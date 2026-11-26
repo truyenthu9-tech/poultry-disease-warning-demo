@@ -1,8 +1,9 @@
 """Schema cho hồ sơ đăng ký trại chờ duyệt."""
 import uuid
+from typing import Literal
 from datetime import datetime
 
-from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator
+from pydantic import BaseModel, ConfigDict, EmailStr, Field, field_validator, model_validator
 
 from app.models.enums import FarmRegistrationStatus, PoultryType
 from app.schemas.common import Location, ORMResponse
@@ -31,6 +32,20 @@ class FarmRegistrationCreate(BaseModel):
         return value.strip() if isinstance(value, str) else value
 
 
+class FarmChangeCreate(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    operation: Literal["update", "delete"]
+    data: FarmRegistrationCreate | None = None
+
+    @model_validator(mode="after")
+    def validate_data_by_operation(self):
+        if self.operation == "update" and self.data is None:
+            raise ValueError("Cần thông tin trang trại để gửi yêu cầu cập nhật")
+        if self.operation == "delete" and self.data is not None:
+            raise ValueError("Yêu cầu xóa không nhận dữ liệu trang trại")
+        return self
+
 class FarmRegistrationReject(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
@@ -46,6 +61,7 @@ class FarmRegistrationResponse(ORMResponse):
     id: uuid.UUID
     submitted_by_id: uuid.UUID
     status: FarmRegistrationStatus
+    operation: str = "create"
 
     farm_name: str
     owner_name: str
@@ -74,4 +90,4 @@ class FarmRegistrationResponse(ORMResponse):
     updated_at: datetime
 
 
-__all__ = ["FarmRegistrationCreate", "FarmRegistrationReject", "FarmRegistrationResponse"]
+__all__ = ["FarmRegistrationCreate", "FarmChangeCreate", "FarmRegistrationReject", "FarmRegistrationResponse"]

@@ -15,8 +15,8 @@ class FarmRegistration(IdTimestampMixin, Base):
     __tablename__ = "farm_registrations"
     __table_args__ = (
         CheckConstraint("status IN ('pending', 'approved', 'rejected')", name="ck_farm_registration_status"),
+        CheckConstraint("operation IN ('create', 'update', 'delete')", name="ck_farm_registration_operation"),
         CheckConstraint("cases_count > 0", name="ck_farm_registration_cases_positive"),
-        UniqueConstraint("farm_id", name="uq_farm_registrations_farm_id"),
         UniqueConstraint("outbreak_id", name="uq_farm_registrations_outbreak_id"),
     )
 
@@ -24,6 +24,7 @@ class FarmRegistration(IdTimestampMixin, Base):
         PG_UUID(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False, index=True
     )
     status: Mapped[str] = mapped_column(String(20), default="pending", server_default="pending", nullable=False, index=True)
+    operation: Mapped[str] = mapped_column(String(20), default="create", server_default="create", nullable=False)
 
     farm_name: Mapped[str] = mapped_column(String(255), nullable=False)
     owner_name: Mapped[str] = mapped_column(String(255), nullable=False)
@@ -52,7 +53,7 @@ class FarmRegistration(IdTimestampMixin, Base):
     reviewed_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     review_note: Mapped[str | None] = mapped_column(Text, nullable=True)
     farm_id: Mapped[uuid.UUID | None] = mapped_column(
-        PG_UUID(as_uuid=True), ForeignKey("farms.id", ondelete="SET NULL"), nullable=True
+        PG_UUID(as_uuid=True), ForeignKey("farms.id", ondelete="SET NULL"), nullable=True, index=True
     )
     outbreak_id: Mapped[uuid.UUID | None] = mapped_column(
         PG_UUID(as_uuid=True), ForeignKey("outbreaks.id", ondelete="SET NULL"), nullable=True

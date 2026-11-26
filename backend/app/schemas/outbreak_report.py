@@ -5,29 +5,14 @@ from datetime import datetime
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from app.schemas.common import Location, ORMResponse
-from app.schemas.farm import PHONE_PATTERN
 
 
 class OutbreakReportCreate(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    reporter_name: str = Field(min_length=1, max_length=255)
-    phone: str = Field(pattern=PHONE_PATTERN)
-    virus_type: str = Field(min_length=1, max_length=255)
-    province: str = Field(min_length=1, max_length=100)
-    district: str | None = Field(default=None, max_length=100)
-    commune: str | None = Field(default=None, max_length=100)
-    hamlet: str | None = Field(default=None, max_length=150)
-    address: str | None = None
-    location: Location
+    farm_id: uuid.UUID
     onset_date: datetime
     cases_count: int = Field(ge=1)
-    description: str | None = None
-
-    @field_validator("reporter_name", "virus_type", "province", mode="before")
-    @classmethod
-    def strip_required_text(cls, value):
-        return value.strip() if isinstance(value, str) else value
 
     @field_validator("onset_date")
     @classmethod

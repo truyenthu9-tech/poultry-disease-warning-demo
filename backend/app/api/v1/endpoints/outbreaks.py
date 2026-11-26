@@ -17,6 +17,7 @@ from app.schemas.outbreak import OutbreakCreate, OutbreakImportResult, OutbreakR
 from app.schemas.user import UserResponse
 from app.services.crawler_service import run_import
 from app.services.spatial_service import find_farms_within_radius
+from app.services.administrative_boundaries import validate_location
 from app.utils.geo import geometry_to_location, location_to_geometry
 
 outbreak_router = APIRouter(prefix="/outbreaks")
@@ -38,6 +39,7 @@ async def create_outbreak(
     db: AsyncSession = Depends(get_db),
     current: UserResponse = Depends(require_staff),
 ):
+    await validate_location(payload.province, payload.commune, payload.location.model_dump())
     data = payload.model_dump(exclude={"location", "radius_km", "reported_date"})
     outbreak = Outbreak(
         **data,
@@ -140,6 +142,11 @@ async def update_outbreak(
 ):
     outbreak = await _get_or_404(db, outbreak_id)
     data = payload.model_dump(exclude_unset=True, exclude={"location"})
+    if payload.location is not None or {"province", "commune"} & data.keys():
+        await validate_location(
+            data.get("province", outbreak.province), data.get("commune", outbreak.commune),
+            payload.location.model_dump() if payload.location else geometry_to_location(outbreak.location),
+        )
     for key, value in data.items():
         setattr(outbreak, key, value)
     if payload.location is not None:

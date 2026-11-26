@@ -24,6 +24,8 @@ services:
       dockerfile: Dockerfile
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000"
     environment:
+      GEOCODING_PROVIDER: ${GEOCODING_PROVIDER:-disabled}
+      GEOAPIFY_API_KEY: ${GEOAPIFY_API_KEY:-}
       DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_DB:-poultry_disease}
       TEST_DATABASE_URL: postgresql+asyncpg://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD:-postgres}@db:5432/${POSTGRES_TEST_DB:-poultry_disease_test}
       DEFAULT_ALERT_RADIUS_KM: "5"

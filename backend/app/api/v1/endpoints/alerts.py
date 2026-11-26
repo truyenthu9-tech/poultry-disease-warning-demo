@@ -11,6 +11,7 @@ from app.models.alert import Alert
 from app.models.enums import AlertStatus, RiskLevel
 from app.models.farm import Farm
 from app.models.outbreak import Outbreak
+from app.services.in_app_notification_service import add_notification
 from app.schemas.alert import AlertCreate, AlertResponse, AlertUpdate
 from app.schemas.user import UserResponse
 from app.services.alert_service import generate_alerts_for_outbreak
@@ -131,6 +132,12 @@ async def create_alert(payload: AlertCreate, db: AsyncSession = Depends(get_db))
         distance_km=round(distance_km, 3),
     )
     db.add(alert)
+    await db.flush()
+    if farm.owner_user_id:
+        add_notification(
+            db, farm.owner_user_id, "Thông báo cảnh báo dịch bệnh", alert.message,
+            "alert_notice", "alert", alert.id,
+        )
     await db.commit()
     await db.refresh(alert)
     return alert

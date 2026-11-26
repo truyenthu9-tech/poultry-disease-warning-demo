@@ -1,928 +1,645 @@
-"""Tests for Alert model, schemas, API endpoints, and alert service."""
+"""Test cảnh báo (SPEC mục 3, 6, 7): model/DB, compute_risk_level, alert_service, API /alerts."""
+import uuid
+from datetime import datetime, timezone
 
 import pytest
-from datetime import datetime, timedelta
-from uuid import uuid4
-from httpx import AsyncClient
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy import func, select, text
+from sqlalchemy.exc import DBAPIError, IntegrityError
 
-from app.models.user import User
-from app.models.farm import Farm
-from app.models.outbreak import Outbreak
+from app.core.config import settings
 from app.models.alert import Alert
-from app.schemas.alert import AlertCreate, AlertAcknowledge, AlertResponse
-from app.services.alert_service import AlertService
-from app.utils.geo import lonlat_to_point
-
-
-class TestAlertModel:
-    """Test Alert SQLAlchemy model."""
-
-    @pytest.mark.asyncio
-    async def test_create_alert(self, db_session: AsyncSession, test_user: User):
-        """Test creating an alert with all fields."""
-        # Create prerequisite farm and outbreak
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi, Vietnam",
-            capacity=10000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-        )
-        outbreak = Outbreak(
-            disease_name="AIV H5N1",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi, Vietnam",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        db_session.add_all([farm, outbreak])
-        await db_session.commit()
-        await db_session.refresh(farm)
-        await db_session.refresh(outbreak)
-
-        # Create alert
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=1.5,
-            risk_level="high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-        await db_session.refresh(alert)
-
-        assert alert.id is not None
-        assert alert.outbreak_id == outbreak.id
-        assert alert.farm_id == farm.id
-        assert alert.distance_km == 1.5
-        assert alert.risk_level == "high"
-        assert alert.status == "pending"
-        assert alert.sent_at is not None
-        assert alert.acknowledged_at is None
-
-    @pytest.mark.asyncio
-    async def test_alert_risk_levels(self, db_session: AsyncSession, test_user: User):
-        """Test all valid risk levels."""
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="layer",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-        )
-        outbreak = Outbreak(
-            disease_name="ND",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="medium",
-        )
-        db_session.add_all([farm, outbreak])
-        await db_session.commit()
-
-        risk_levels = ["very_high", "high", "medium", "low"]
-        for i, level in enumerate(risk_levels):
-            alert = Alert(
-                outbreak_id=outbreak.id,
-                farm_id=farm.id,
-                distance_km=float(i + 1),
-                risk_level=level,
-                status="pending",
-            )
-            db_session.add(alert)
-        await db_session.commit()
-
-        # Verify all saved
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alerts = result.scalars().all()
-        assert len(alerts) == 4
-        saved_levels = {a.risk_level for a in alerts}
-        assert saved_levels == set(risk_levels)
-
-    @pytest.mark.asyncio
-    async def test_alert_status_transitions(self, db_session: AsyncSession, test_user: User):
-        """Test alert status transitions."""
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-        )
-        outbreak = Outbreak(
-            disease_name="IB",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="low",
-        )
-        db_session.add_all([farm, outbreak])
-        await db_session.commit()
-        await db_session.refresh(farm)
-        await db_session.refresh(outbreak)
-
-        # Create pending alert
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=3.0,
-            risk_level="medium",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-        await db_session.refresh(alert)
-
-        # Acknowledge
-        alert.status = "acknowledged"
-        alert.acknowledged_at = datetime.utcnow()
-        await db_session.commit()
-        await db_session.refresh(alert)
-        assert alert.status == "acknowledged"
-        assert alert.acknowledged_at is not None
-
-        # Dismiss
-        alert.status = "dismissed"
-        await db_session.commit()
-        await db_session.refresh(alert)
-        assert alert.status == "dismissed"
-
-    @pytest.mark.asyncio
-    async def test_alert_relationships(self, db_session: AsyncSession, test_user: User):
-        """Test alert relationships to farm and outbreak."""
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-        )
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        db_session.add_all([farm, outbreak])
-        await db_session.commit()
-        await db_session.refresh(farm)
-        await db_session.refresh(outbreak)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=1.0,
-            risk_level="very_high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-        await db_session.refresh(alert)
-
-        # Test relationships
-        assert alert.farm == farm
-        assert alert.outbreak == outbreak
-        assert alert.farm_id == farm.id
-        assert alert.outbreak_id == outbreak.id
-
-
-class TestAlertSchemas:
-    """Test Pydantic schemas for alerts."""
-
-    def test_alert_create_schema(self):
-        """Test AlertCreate schema validation."""
-        alert_data = {
-            "outbreak_id": uuid4(),
-            "farm_id": uuid4(),
-            "distance_km": 2.5,
-            "risk_level": "high",
-            "status": "pending",
-        }
-        alert = AlertCreate(**alert_data)
-        assert alert.distance_km == 2.5
-        assert alert.risk_level == "high"
-        assert alert.status == "pending"
-
-    def test_alert_create_invalid_risk_level(self):
-        """Test AlertCreate rejects invalid risk level."""
-        with pytest.raises(ValueError):
-            AlertCreate(
-                outbreak_id=uuid4(),
-                farm_id=uuid4(),
-                distance_km=1.0,
-                risk_level="invalid_level",
-            )
-
-    def test_alert_create_invalid_status(self):
-        """Test AlertCreate rejects invalid status."""
-        with pytest.raises(ValueError):
-            AlertCreate(
-                outbreak_id=uuid4(),
-                farm_id=uuid4(),
-                distance_km=1.0,
-                risk_level="high",
-                status="invalid_status",
-            )
-
-    def test_alert_create_negative_distance(self):
-        """Test AlertCreate rejects negative distance."""
-        with pytest.raises(ValueError):
-            AlertCreate(
-                outbreak_id=uuid4(),
-                farm_id=uuid4(),
-                distance_km=-1.0,
-                risk_level="high",
-            )
-
-    def test_alert_acknowledge_schema(self):
-        """Test AlertAcknowledge schema."""
-        ack = AlertAcknowledge()
-        assert ack.status == "acknowledged"
-
-    def test_alert_response_schema(self):
-        """Test AlertResponse schema serialization."""
-        alert_id = uuid4()
-        outbreak_id = uuid4()
-        farm_id = uuid4()
-        now = datetime.utcnow()
-
-        alert_data = {
-            "id": alert_id,
-            "outbreak_id": outbreak_id,
-            "farm_id": farm_id,
-            "distance_km": 1.5,
-            "risk_level": "high",
-            "status": "pending",
-            "sent_at": now,
-            "acknowledged_at": None,
-            "outbreak": None,
-            "farm": None,
-        }
-        response = AlertResponse(**alert_data)
-        assert response.id == alert_id
-        assert response.risk_level == "high"
-        assert response.status == "pending"
-
-
-class TestAlertService:
-    """Test AlertService business logic."""
-
-    @pytest.mark.asyncio
-    async def test_generate_alerts_for_outbreak(self, db_session: AsyncSession, test_user: User):
-        """Test generating alerts for farms near a confirmed outbreak."""
-        # Create outbreak in Hanoi
-        outbreak = Outbreak(
-            disease_name="AIV H5N1",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi, Vietnam",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-            mortality_count=50,
-            at_risk_count=10000,
-        )
-        db_session.add(outbreak)
-
-        # Create farms at various distances
-        farms_data = [
-            ("Farm Very Close", 105.851, 21.031),   # ~0.5 km -> very_high
-            ("Farm Close", 105.86, 21.03),           # ~1 km -> high
-            ("Farm Medium", 105.89, 21.03),          # ~4 km -> medium
-            ("Farm Far", 105.93, 21.03),             # ~8 km -> low
-            ("Farm Outside", 106.00, 21.03),         # ~15 km -> no alert
-        ]
-
-        farms = []
-        for name, lon, lat in farms_data:
-            farm = Farm(
-                name=name,
-                location=lonlat_to_point(lon, lat),
-                address=f"{name} address",
-                capacity=5000,
-                farm_type="broiler",
-                owner_id=test_user.id,
-                contact_phone="0123456789",
-                status="active",
-            )
-            farms.append(farm)
-            db_session.add(farm)
-
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        for farm in farms:
-            await db_session.refresh(farm)
-
-        # Generate alerts
-        service = AlertService(db_session)
-        alerts_created = await service.generate_alerts_for_outbreak(outbreak.id, alert_radius_km=10.0)
-
-        assert alerts_created == 4  # Excludes "Farm Outside"
-
-        # Verify alerts have correct risk levels
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alerts = result.scalars().all()
-
-        risk_levels = {alert.farm_id: alert.risk_level for alert in alerts}
-        
-        # Map farm names to risk levels (need to match by distance)
-        farm_by_id = {farm.id: farm.name for farm in farms}
-        for alert in alerts:
-            farm_name = farm_by_id[alert.farm_id]
-            if "Very Close" in farm_name:
-                assert alert.risk_level == "very_high"
-                assert alert.distance_km < 1
-            elif "Close" in farm_name and "Very" not in farm_name:
-                assert alert.risk_level == "high"
-                assert 1 <= alert.distance_km < 3
-            elif "Medium" in farm_name:
-                assert alert.risk_level == "medium"
-                assert 3 <= alert.distance_km < 5
-            elif "Far" in farm_name and "Outside" not in farm_name:
-                assert alert.risk_level == "low"
-                assert 5 <= alert.distance_km < 10
-
-    @pytest.mark.asyncio
-    async def test_generate_alerts_skips_inactive_farms(self, db_session: AsyncSession, test_user: User):
-        """Test that inactive farms don't receive alerts."""
-        outbreak = Outbreak(
-            disease_name="ND",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="medium",
-        )
-        db_session.add(outbreak)
-
-        # Active farm
-        active_farm = Farm(
-            name="Active Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="layer",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        # Inactive farm
-        inactive_farm = Farm(
-            name="Inactive Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="inactive",
-        )
-        # Quarantined farm
-        quarantined_farm = Farm(
-            name="Quarantined Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="breeder",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="quarantined",
-        )
-
-        db_session.add_all([active_farm, inactive_farm, quarantined_farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-
-        service = AlertService(db_session)
-        alerts_created = await service.generate_alerts_for_outbreak(outbreak.id, alert_radius_km=10.0)
-
-        assert alerts_created == 1  # Only active farm
-
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alerts = result.scalars().all()
-        assert len(alerts) == 1
-        assert alerts[0].farm_id == active_farm.id
-
-    @pytest.mark.asyncio
-    async def test_generate_alerts_idempotent(self, db_session: AsyncSession, test_user: User):
-        """Test that generating alerts twice doesn't create duplicates."""
-        outbreak = Outbreak(
-            disease_name="IB",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="low",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        service = AlertService(db_session)
-        
-        # First generation
-        count1 = await service.generate_alerts_for_outbreak(outbreak.id)
-        # Second generation
-        count2 = await service.generate_alerts_for_outbreak(outbreak.id)
-
-        assert count1 == 1
-        assert count2 == 0  # No new alerts
-
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alerts = result.scalars().all()
-        assert len(alerts) == 1
-
-    @pytest.mark.asyncio
-    async def test_acknowledge_alert(self, db_session: AsyncSession, test_user: User):
-        """Test acknowledging an alert."""
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        service = AlertService(db_session)
-        await service.generate_alerts_for_outbreak(outbreak.id)
-
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alert = result.scalars().first()
-
-        # Acknowledge
-        acknowledged_alert = await service.acknowledge_alert(alert.id, test_user.id)
-        
-        assert acknowledged_alert is not None
-        assert acknowledged_alert.status == "acknowledged"
-        assert acknowledged_alert.acknowledged_at is not None
-
-    @pytest.mark.asyncio
-    async def test_acknowledge_alert_not_found(self, db_session: AsyncSession):
-        """Test acknowledging non-existent alert returns None."""
-        service = AlertService(db_session)
-        result = await service.acknowledge_alert(uuid4(), uuid4())
-        assert result is None
-
-    @pytest.mark.asyncio
-    async def test_get_user_alerts(self, db_session: AsyncSession, test_user: User):
-        """Test getting alerts for a specific user."""
-        # Create another user
-        other_user = User(
-            email="other@example.com",
-            hashed_password="hashed",
-            full_name="Other User",
-            is_active=True,
-        )
-        db_session.add(other_user)
-        await db_session.commit()
-        await db_session.refresh(other_user)
-
-        # Create outbreak
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        db_session.add(outbreak)
-
-        # Create farms for both users
-        user_farm = Farm(
-            name="User Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        other_farm = Farm(
-            name="Other Farm",
-            location=lonlat_to_point(105.87, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="layer",
-            owner_id=other_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([user_farm, other_farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-
-        service = AlertService(db_session)
-        await service.generate_alerts_for_outbreak(outbreak.id)
-
-        # Get alerts for test_user
-        user_alerts = await service.get_user_alerts(test_user.id)
-        assert len(user_alerts) == 1
-        assert user_alerts[0].farm_id == user_farm.id
-
-        # Get alerts for other_user
-        other_alerts = await service.get_user_alerts(other_user.id)
-        assert len(other_alerts) == 1
-        assert other_alerts[0].farm_id == other_farm.id
-
-    @pytest.mark.asyncio
-    async def test_get_alert_stats(self, db_session: AsyncSession, test_user: User):
-        """Test getting alert statistics."""
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        db_session.add(outbreak)
-
-        farms = []
-        for i, (name, lon, lat) in enumerate([
-            ("Farm 1", 105.851, 21.031),  # very_high
-            ("Farm 2", 105.86, 21.03),    # high
-            ("Farm 3", 105.89, 21.03),    # medium
-            ("Farm 4", 105.93, 21.03),    # low
-        ]):
-            farm = Farm(
-                name=name,
-                location=lonlat_to_point(lon, lat),
-                address="Hanoi",
-                capacity=5000,
-                farm_type="broiler",
-                owner_id=test_user.id,
-                contact_phone="0123456789",
-                status="active",
-            )
-            farms.append(farm)
-            db_session.add(farm)
-
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-
-        service = AlertService(db_session)
-        await service.generate_alerts_for_outbreak(outbreak.id)
-
-        stats = await service.get_alert_stats(outbreak.id)
-
-        assert stats["total_alerts"] == 4
-        assert stats["by_risk_level"]["very_high"] == 1
-        assert stats["by_risk_level"]["high"] == 1
-        assert stats["by_risk_level"]["medium"] == 1
-        assert stats["by_risk_level"]["low"] == 1
-        assert stats["by_status"]["pending"] == 4
-        assert stats["by_status"]["acknowledged"] == 0
-        assert stats["by_status"]["dismissed"] == 0
-
-
-class TestAlertAPIEndpoints:
-    """Test Alert API endpoints (requires test client)."""
-
-    @pytest.mark.asyncio
-    async def test_get_alerts_list(self, client: AsyncClient, auth_headers: dict, test_user: User, db_session: AsyncSession):
-        """Test GET /alerts/ endpoint."""
-        # Setup: create outbreak, farm, alert
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=1.5,
-            risk_level="high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-
-        # Test endpoint
-        response = await client.get("/api/v1/alerts/", headers=auth_headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
-        assert len(data["data"]) >= 1
-
-    @pytest.mark.asyncio
-    async def test_get_alert_detail(self, client: AsyncClient, auth_headers: dict, db_session: AsyncSession, test_user: User):
-        """Test GET /alerts/{alert_id} endpoint."""
-        outbreak = Outbreak(
-            disease_name="ND",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="medium",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="layer",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=2.0,
-            risk_level="high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-        await db_session.refresh(alert)
-
-        response = await client.get(f"/api/v1/alerts/{alert.id}", headers=auth_headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["id"] == str(alert.id)
-        assert data["risk_level"] == "high"
-
-    @pytest.mark.asyncio
-    async def test_acknowledge_alert_endpoint(self, client: AsyncClient, auth_headers: dict, db_session: AsyncSession, test_user: User):
-        """Test POST /alerts/{alert_id}/acknowledge endpoint."""
-        outbreak = Outbreak(
-            disease_name="IB",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="low",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=3.0,
-            risk_level="medium",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-        await db_session.refresh(alert)
-
-        response = await client.post(f"/api/v1/alerts/{alert.id}/acknowledge", headers=auth_headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert data["status"] == "acknowledged"
-        assert data["acknowledged_at"] is not None
-
-    @pytest.mark.asyncio
-    async def test_get_my_alerts(self, client: AsyncClient, auth_headers: dict, db_session: AsyncSession, test_user: User):
-        """Test GET /alerts/my-alerts endpoint."""
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        farm = Farm(
-            name="My Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=1.0,
-            risk_level="very_high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-
-        response = await client.get("/api/v1/alerts/my-alerts", headers=auth_headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert "data" in data
-        assert len(data["data"]) >= 1
-        # All alerts should belong to user's farms
-        for alert_data in data["data"]:
-            assert alert_data["farm"]["owner_id"] == str(test_user.id)
-
-    @pytest.mark.asyncio
-    async def test_get_alert_stats_endpoint(self, client: AsyncClient, auth_headers: dict, db_session: AsyncSession, test_user: User):
-        """Test GET /alerts/stats endpoint."""
-        outbreak = Outbreak(
-            disease_name="ND",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="medium",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="layer",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        alert = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=2.0,
-            risk_level="high",
-            status="pending",
-        )
-        db_session.add(alert)
-        await db_session.commit()
-
-        response = await client.get("/api/v1/alerts/stats", headers=auth_headers)
-        assert response.status_code == 200
-        data = response.json()
-        assert "total_alerts" in data
-        assert "by_risk_level" in data
-        assert "by_status" in data
-
-
-class TestAlertEdgeCases:
-    """Test edge cases and error conditions."""
-
-    @pytest.mark.asyncio
-    async def test_alert_for_suspected_outbreak_not_generated(self, db_session: AsyncSession, test_user: User):
-        """Test that alerts are not generated for suspected (unconfirmed) outbreaks."""
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="suspected",  # Not confirmed
-            severity="high",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-
-        service = AlertService(db_session)
-        # Service should check outbreak status before generating
-        # This test documents expected behavior - implementation may vary
-        alerts_created = await service.generate_alerts_for_outbreak(outbreak.id)
-        # If service checks for confirmed status, should be 0
-        # If not, this test will need adjustment based on implementation
-
-    @pytest.mark.asyncio
-    async def test_duplicate_alert_prevention(self, db_session: AsyncSession, test_user: User):
-        """Test that duplicate alerts for same outbreak-farm pair are prevented."""
-        outbreak = Outbreak(
-            disease_name="AIV",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-        )
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.86, 21.03),
-            address="Hanoi",
-            capacity=5000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-            status="active",
-        )
-        db_session.add_all([outbreak, farm])
-        await db_session.commit()
-        await db_session.refresh(outbreak)
-        await db_session.refresh(farm)
-
-        # Create first alert manually
-        alert1 = Alert(
-            outbreak_id=outbreak.id,
-            farm_id=farm.id,
-            distance_km=1.5,
-            risk_level="high",
-            status="pending",
-        )
-        db_session.add(alert1)
-        await db_session.commit()
-
-        # Try to generate alerts again
-        service = AlertService(db_session)
-        alerts_created = await service.generate_alerts_for_outbreak(outbreak.id)
-
-        assert alerts_created == 0  # No duplicate
-
-        from sqlalchemy import select
-        result = await db_session.execute(select(Alert).where(Alert.outbreak_id == outbreak.id))
-        alerts = result.scalars().all()
-        assert len(alerts) == 1
+from app.models.enums import AlertStatus, OutbreakStatus, RiskLevel
+from app.services.alert_service import compute_risk_level, generate_alerts_for_outbreak
+from app.services.notification_service import Notifier
+from tests.helpers import point_at
+
+ALERTS = "/api/v1/alerts"
+OUTBREAKS = "/api/v1/outbreaks"
+
+
+def generate_url(outbreak) -> str:
+    return f"{ALERTS}/outbreaks/{outbreak.id}/generate"
+
+
+class RecordingNotifier(Notifier):
+    def __init__(self):
+        self.calls = []
+
+    async def send(self, alert, farm):
+        self.calls.append({"farm_id": farm.id, "alert_farm_id": alert.farm_id, "status": alert.status})
+
+
+class FailingNotifier(Notifier):
+    async def send(self, alert, farm):
+        raise RuntimeError("SMTP down")
+
+
+class FailForNamedFarm(Notifier):
+    def __init__(self, bad_name):
+        self.bad_name = bad_name
+
+    async def send(self, alert, farm):
+        if farm.name == self.bad_name:
+            raise RuntimeError("gửi thất bại")
+
+
+# --------------------------------------------------------------------------- #
+# compute_risk_level (thuần Python)
+# --------------------------------------------------------------------------- #
+class TestComputeRiskLevel:
+    @pytest.mark.parametrize(
+        ("distance", "expected"),
+        [
+            (0.0, RiskLevel.CRITICAL),
+            (0.5, RiskLevel.CRITICAL),
+            (1.0, RiskLevel.CRITICAL),
+            (1.0001, RiskLevel.HIGH),
+            (2.0, RiskLevel.HIGH),
+            (3.0, RiskLevel.HIGH),
+            (3.0001, RiskLevel.MEDIUM),
+            (4.0, RiskLevel.MEDIUM),
+            (5.0, RiskLevel.MEDIUM),
+            (5.0001, RiskLevel.LOW),
+            (50.0, RiskLevel.LOW),
+        ],
+    )
+    def test_thresholds_are_inclusive_upper_bounds(self, distance, expected):
+        assert compute_risk_level(distance) == expected
+
+    def test_risk_never_decreases_as_distance_grows(self):
+        order = [RiskLevel.CRITICAL, RiskLevel.HIGH, RiskLevel.MEDIUM, RiskLevel.LOW]
+        ranks = [order.index(compute_risk_level(d / 10)) for d in range(0, 80)]
+        assert ranks == sorted(ranks)
+
+    def test_thresholds_come_from_settings(self, monkeypatch):
+        monkeypatch.setattr(settings, "RISK_CRITICAL_KM", 2.0)
+        monkeypatch.setattr(settings, "RISK_HIGH_KM", 4.0)
+        monkeypatch.setattr(settings, "RISK_MEDIUM_KM", 8.0)
+        assert compute_risk_level(1.5) == RiskLevel.CRITICAL
+        assert compute_risk_level(3.5) == RiskLevel.HIGH
+        assert compute_risk_level(7.0) == RiskLevel.MEDIUM
+        assert compute_risk_level(8.5) == RiskLevel.LOW
+
+
+# --------------------------------------------------------------------------- #
+# Model / ràng buộc ở mức database
+# --------------------------------------------------------------------------- #
+class TestAlertModelConstraints:
+    async def test_defaults_are_applied(self, session_factory, make_farm, make_outbreak):
+        farm, outbreak = await make_farm(), await make_outbreak()
+        async with session_factory() as s:
+            alert = Alert(outbreak_id=outbreak.id, farm_id=farm.id, risk_level=RiskLevel.LOW, message="m")
+            s.add(alert)
+            await s.commit()
+            await s.refresh(alert)
+        assert alert.status == AlertStatus.PENDING
+        assert alert.sent_at is None
+        assert alert.distance_km == 0.0
+        assert isinstance(alert.id, uuid.UUID)
+        assert alert.created_at is not None and alert.updated_at is not None
+
+    async def test_unique_outbreak_farm_pair(self, session_factory, make_farm, make_outbreak, make_alert):
+        farm, outbreak = await make_farm(), await make_outbreak()
+        await make_alert(outbreak, farm)
+        async with session_factory() as s:
+            s.add(Alert(outbreak_id=outbreak.id, farm_id=farm.id, risk_level=RiskLevel.LOW, message="trùng"))
+            with pytest.raises(IntegrityError):
+                await s.commit()
+
+    async def test_same_farm_can_be_alerted_by_different_outbreaks(
+        self, db_session, make_farm, make_outbreak, make_alert
+    ):
+        farm = await make_farm()
+        await make_alert(await make_outbreak(), farm)
+        await make_alert(await make_outbreak(virus_type="H5N6"), farm)
+        assert (await db_session.execute(select(func.count()).select_from(Alert))).scalar_one() == 2
+
+    async def test_foreign_keys_are_enforced(self, session_factory, make_farm):
+        farm = await make_farm()
+        async with session_factory() as s:
+            s.add(Alert(outbreak_id=uuid.uuid4(), farm_id=farm.id, risk_level=RiskLevel.LOW, message="m"))
+            with pytest.raises(IntegrityError):
+                await s.commit()
+
+    async def test_deleting_farm_cascades(self, session_factory, make_farm, make_outbreak, make_alert):
+        farm, outbreak = await make_farm(), await make_outbreak()
+        await make_alert(outbreak, farm)
+        async with session_factory() as s:
+            await s.delete(await s.get(type(farm), farm.id))
+            await s.commit()
+            assert (await s.execute(select(func.count()).select_from(Alert))).scalar_one() == 0
+
+    async def test_deleting_outbreak_cascades(self, session_factory, make_farm, make_outbreak, make_alert):
+        farm, outbreak = await make_farm(), await make_outbreak()
+        await make_alert(outbreak, farm)
+        async with session_factory() as s:
+            await s.delete(await s.get(type(outbreak), outbreak.id))
+            await s.commit()
+            assert (await s.execute(select(func.count()).select_from(Alert))).scalar_one() == 0
+
+    async def test_database_rejects_unknown_enum_label(self, db_session):
+        with pytest.raises(DBAPIError):
+            await db_session.execute(text("SELECT 'extreme'::risk_level"))
+
+
+# --------------------------------------------------------------------------- #
+# alert_service.generate_alerts_for_outbreak
+# --------------------------------------------------------------------------- #
+class TestGenerateAlertsService:
+    async def test_creates_one_alert_per_farm_in_radius(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=5.0)
+        near, mid = await make_farm("gần", **point_at(north_km=0.5)), await make_farm("giữa", **point_at(north_km=4.0))
+        await make_farm("xa", **point_at(north_km=6.0))
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        assert [a.farm_id for a in alerts] == [near.id, mid.id]
+        assert all(a.outbreak_id == outbreak.id for a in alerts)
+
+    async def test_distance_and_risk_are_computed(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=10.0)
+        await make_farm("A", **point_at(north_km=0.5))
+        await make_farm("B", **point_at(north_km=2.0))
+        await make_farm("C", **point_at(north_km=4.0))
+        await make_farm("D", **point_at(north_km=7.0))
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        assert [a.risk_level for a in alerts] == [RiskLevel.CRITICAL, RiskLevel.HIGH, RiskLevel.MEDIUM, RiskLevel.LOW]
+        assert [a.distance_km for a in alerts] == pytest.approx([0.5, 2.0, 4.0, 7.0], rel=0.01)
+
+    async def test_risk_boundaries_around_thresholds(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=10.0)
+        expected = {}
+        for km, risk in [(0.97, RiskLevel.CRITICAL), (1.03, RiskLevel.HIGH), (2.97, RiskLevel.HIGH),
+                         (3.03, RiskLevel.MEDIUM), (4.97, RiskLevel.MEDIUM), (5.03, RiskLevel.LOW)]:
+            farm = await make_farm(f"{km}", **point_at(north_km=km))
+            expected[farm.id] = risk
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        assert {a.farm_id: a.risk_level for a in alerts} == expected
+
+    async def test_message_mentions_virus_province_farm_and_distance(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(virus_type="H5N6", province="Bắc Ninh")
+        await make_farm("Trại Yên Phong", **point_at(north_km=2.0))
+        [alert] = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        for part in ("H5N6", "Bắc Ninh", "Trại Yên Phong", "km"):
+            assert part in alert.message
+
+    async def test_successful_send_marks_alert_sent(self, db_session, session_factory, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        before = datetime.now(timezone.utc)
+        [alert] = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        assert alert.status == AlertStatus.SENT
+        assert alert.sent_at is not None and alert.sent_at >= before
+        async with session_factory() as s:  # đã được commit
+            stored = (await s.execute(select(Alert))).scalar_one()
+        assert stored.status == AlertStatus.SENT and stored.sent_at is not None
+
+    async def test_failed_send_marks_alert_failed_but_keeps_it(self, db_session, session_factory, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        [alert] = await generate_alerts_for_outbreak(db_session, outbreak, notifier=FailingNotifier())
+        assert alert.status == AlertStatus.FAILED and alert.sent_at is None
+        async with session_factory() as s:
+            stored = (await s.execute(select(Alert))).scalar_one()
+        assert stored.status == AlertStatus.FAILED
+
+    async def test_one_failure_does_not_stop_other_notifications(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("tốt 1", **point_at(north_km=1.0))
+        bad = await make_farm("hỏng", **point_at(north_km=2.0))
+        await make_farm("tốt 2", **point_at(north_km=3.0))
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=FailForNamedFarm("hỏng"))
+        by_farm = {a.farm_id: a.status for a in alerts}
+        assert by_farm[bad.id] == AlertStatus.FAILED
+        assert sorted(s.value for s in by_farm.values()) == ["failed", "sent", "sent"]
+
+    async def test_notifier_called_once_per_new_alert_with_pending_alert(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        farms = [await make_farm(f"F{i}", **point_at(north_km=i + 1)) for i in range(3)]
+        notifier = RecordingNotifier()
+        await generate_alerts_for_outbreak(db_session, outbreak, notifier=notifier)
+        assert [c["farm_id"] for c in notifier.calls] == [f.id for f in farms]
+        assert all(c["farm_id"] == c["alert_farm_id"] for c in notifier.calls)
+        assert all(c["status"] == AlertStatus.PENDING for c in notifier.calls)
+
+    async def test_default_notifier_is_console(self, db_session, make_farm, make_outbreak, capsys):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        await generate_alerts_for_outbreak(db_session, outbreak)
+        assert "[ConsoleNotifier]" in capsys.readouterr().out
+
+    async def test_farms_that_already_have_alert_are_skipped(self, db_session, make_farm, make_outbreak, make_alert):
+        outbreak = await make_outbreak()
+        old, new = await make_farm("cũ", **point_at(north_km=1.0)), await make_farm("mới", **point_at(north_km=2.0))
+        await make_alert(outbreak, old, message="Nội dung cũ", status=AlertStatus.ACKNOWLEDGED)
+        notifier = RecordingNotifier()
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=notifier)
+        assert [a.farm_id for a in alerts] == [new.id]
+        assert [c["farm_id"] for c in notifier.calls] == [new.id]
+        stored_old = (await db_session.execute(select(Alert).where(Alert.farm_id == old.id))).scalar_one()
+        assert stored_old.message == "Nội dung cũ" and stored_old.status == AlertStatus.ACKNOWLEDGED
+
+    async def test_second_run_is_idempotent(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        assert len(await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())) == 1
+        assert await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier()) == []
+        assert (await db_session.execute(select(func.count()).select_from(Alert))).scalar_one() == 1
+
+    @pytest.mark.parametrize("status", [OutbreakStatus.CONTAINED, OutbreakStatus.CLOSED])
+    async def test_only_active_outbreaks_generate_alerts(self, db_session, make_farm, make_outbreak, status):
+        outbreak = await make_outbreak(status=status)
+        await make_farm("A", **point_at(north_km=1.0))
+        notifier = RecordingNotifier()
+        assert await generate_alerts_for_outbreak(db_session, outbreak, notifier=notifier) == []
+        assert notifier.calls == []
+        assert (await db_session.execute(select(func.count()).select_from(Alert))).scalar_one() == 0
+
+    async def test_outbreak_without_location_generates_nothing(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(with_location=False)
+        await make_farm("A")
+        assert await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier()) == []
+
+    async def test_uses_the_outbreak_own_radius(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=1.0)
+        near = await make_farm("gần", **point_at(north_km=0.5))
+        await make_farm("xa", **point_at(north_km=2.0))
+        alerts = await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier())
+        assert [a.farm_id for a in alerts] == [near.id]
+
+    async def test_inactive_and_locationless_farms_are_skipped(self, db_session, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("tắt", is_active=False, **point_at(north_km=1.0))
+        await make_farm("không toạ độ", with_location=False)
+        assert await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier()) == []
+
+    async def test_no_farms_returns_empty_list(self, db_session, make_outbreak):
+        outbreak = await make_outbreak()
+        assert await generate_alerts_for_outbreak(db_session, outbreak, notifier=RecordingNotifier()) == []
+
+
+# --------------------------------------------------------------------------- #
+# POST /alerts/outbreaks/{id}/generate
+# --------------------------------------------------------------------------- #
+class TestGenerateEndpoint:
+    async def test_creates_alerts_for_farms_in_radius_only(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        near, mid = await make_farm("gần", **point_at(north_km=0.5)), await make_farm("giữa", **point_at(north_km=4.0))
+        await make_farm("xa", **point_at(north_km=6.0))
+        r = await client.post(generate_url(outbreak))
+        assert r.status_code == 201
+        body = r.json()
+        assert [a["farm_id"] for a in body] == [str(near.id), str(mid.id)]
+        assert all(a["outbreak_id"] == str(outbreak.id) for a in body)
+
+    async def test_alert_fields(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak(virus_type="H5N1", province="Hà Nội")
+        await make_farm("Trại X", **point_at(north_km=2.0))
+        [alert] = (await client.post(generate_url(outbreak))).json()
+        uuid.UUID(alert["id"])
+        assert alert["risk_level"] == "high"
+        assert alert["distance_km"] == pytest.approx(2.0, rel=0.01)
+        assert alert["status"] == "sent"
+        assert datetime.fromisoformat(alert["sent_at"]).tzinfo is not None
+        assert "H5N1" in alert["message"] and "Trại X" in alert["message"]
+        assert alert["created_at"] and alert["updated_at"]
+
+    async def test_risk_level_per_distance(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=8.0)
+        for km in (0.5, 2.0, 4.0, 6.0):
+            await make_farm(f"{km}", **point_at(north_km=km))
+        body = (await client.post(generate_url(outbreak))).json()
+        assert [a["risk_level"] for a in body] == ["critical", "high", "medium", "low"]
+
+    async def test_alerts_are_persisted_and_listable(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        for km in (1, 2):
+            await make_farm(f"F{km}", **point_at(north_km=km))
+        created = (await client.post(generate_url(outbreak))).json()
+        listed = (await client.get(ALERTS, params={"outbreak_id": str(outbreak.id)})).json()
+        assert sorted(a["id"] for a in listed) == sorted(a["id"] for a in created)
+
+    async def test_second_call_returns_empty_list_and_creates_nothing(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        assert len((await client.post(generate_url(outbreak))).json()) == 1
+        r = await client.post(generate_url(outbreak))
+        assert r.status_code == 201 and r.json() == []
+        assert len((await client.get(ALERTS)).json()) == 1
+
+    async def test_new_farm_gets_alert_on_next_call_only(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        first = await make_farm("A", **point_at(north_km=1.0))
+        await client.post(generate_url(outbreak))
+        second = await make_farm("B", **point_at(north_km=2.0))
+        body = (await client.post(generate_url(outbreak))).json()
+        assert [a["farm_id"] for a in body] == [str(second.id)]
+        assert len((await client.get(ALERTS, params={"farm_id": str(first.id)})).json()) == 1
+
+    async def test_regenerate_keeps_acknowledged_status(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        [alert] = (await client.post(generate_url(outbreak))).json()
+        await client.patch(f"{ALERTS}/{alert['id']}/acknowledge")
+        await client.post(generate_url(outbreak))
+        assert (await client.get(f"{ALERTS}/{alert['id']}")).json()["status"] == "acknowledged"
+
+    @pytest.mark.parametrize("status", ["contained", "closed"])
+    async def test_non_active_outbreak_returns_empty_list(self, client, make_farm, make_outbreak, status):
+        outbreak = await make_outbreak(status=OutbreakStatus(status))
+        await make_farm("A", **point_at(north_km=1.0))
+        r = await client.post(generate_url(outbreak))
+        assert r.status_code == 201 and r.json() == []
+        assert (await client.get(ALERTS)).json() == []
+
+    async def test_outbreak_closed_after_creation_stops_generating(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        await client.put(f"{OUTBREAKS}/{outbreak.id}", json={"status": "closed"})
+        assert (await client.post(generate_url(outbreak))).json() == []
+
+    async def test_uses_outbreak_radius_km(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak(radius_km=1.0)
+        near = await make_farm("gần", **point_at(north_km=0.5))
+        await make_farm("xa", **point_at(north_km=2.0))
+        body = (await client.post(generate_url(outbreak))).json()
+        assert [a["farm_id"] for a in body] == [str(near.id)]
+
+    async def test_inactive_farms_get_no_alert(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("tắt", is_active=False, **point_at(north_km=1.0))
+        assert (await client.post(generate_url(outbreak))).json() == []
+
+    async def test_no_farms_in_radius_returns_empty_list(self, client, make_outbreak):
+        outbreak = await make_outbreak()
+        r = await client.post(generate_url(outbreak))
+        assert r.status_code == 201 and r.json() == []
+
+    async def test_failed_notification_is_reported_as_failed(self, client, make_farm, make_outbreak, monkeypatch):
+        monkeypatch.setattr("app.services.alert_service.ConsoleNotifier", FailingNotifier)
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        [alert] = (await client.post(generate_url(outbreak))).json()
+        assert alert["status"] == "failed" and alert["sent_at"] is None
+        assert (await client.get(f"{ALERTS}/{alert['id']}")).json()["status"] == "failed"
+
+    async def test_unknown_outbreak_returns_404(self, client):
+        assert (await client.post(f"{ALERTS}/outbreaks/{uuid.uuid4()}/generate")).status_code == 404
+
+    async def test_malformed_outbreak_id_returns_422(self, client):
+        assert (await client.post(f"{ALERTS}/outbreaks/abc/generate")).status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# GET /alerts
+# --------------------------------------------------------------------------- #
+class TestListAlerts:
+    async def test_empty(self, client):
+        r = await client.get(ALERTS)
+        assert r.status_code == 200 and r.json() == []
+
+    async def test_newest_first(self, client, make_farm, make_outbreak, make_alert):
+        outbreak = await make_outbreak()
+        alerts = [await make_alert(outbreak, await make_farm(f"F{i}")) for i in range(3)]
+        ids = [a["id"] for a in (await client.get(ALERTS)).json()]
+        assert ids == [str(a.id) for a in reversed(alerts)]
+
+    async def test_response_shape(self, client, make_farm, make_outbreak, make_alert):
+        await make_alert(await make_outbreak(), await make_farm())
+        item = (await client.get(ALERTS)).json()[0]
+        assert set(item) == {"id", "outbreak_id", "farm_id", "distance_km", "risk_level",
+                             "message", "status", "sent_at", "created_at", "updated_at"}
+
+    async def test_pagination(self, client, make_farm, make_outbreak, make_alert):
+        outbreak = await make_outbreak()
+        for i in range(5):
+            await make_alert(outbreak, await make_farm(f"F{i}"))
+        sizes = [len((await client.get(ALERTS, params={"page": p, "page_size": 2})).json()) for p in (1, 2, 3, 4)]
+        assert sizes == [2, 2, 1, 0]
+
+    @pytest.mark.parametrize("params", [{"page": 0}, {"page_size": 0}, {"page_size": 101}])
+    async def test_invalid_pagination_returns_422(self, client, params):
+        assert (await client.get(ALERTS, params=params)).status_code == 422
+
+    @pytest.fixture
+    async def world(self, make_farm, make_outbreak, make_alert):
+        o1, o2 = await make_outbreak(virus_type="H5N1"), await make_outbreak(virus_type="H5N6")
+        f1, f2, f3 = await make_farm("F1"), await make_farm("F2"), await make_farm("F3")
+        a1 = await make_alert(o1, f1, risk_level=RiskLevel.CRITICAL, status=AlertStatus.SENT)
+        a2 = await make_alert(o1, f2, risk_level=RiskLevel.LOW, status=AlertStatus.PENDING)
+        a3 = await make_alert(o2, f1, risk_level=RiskLevel.HIGH, status=AlertStatus.ACKNOWLEDGED)
+        a4 = await make_alert(o2, f3, risk_level=RiskLevel.HIGH, status=AlertStatus.FAILED)
+        return {"o1": o1, "o2": o2, "f1": f1, "f2": f2, "f3": f3, "a1": a1, "a2": a2, "a3": a3, "a4": a4}
+
+    async def _ids(self, client, **params):
+        r = await client.get(ALERTS, params=params)
+        assert r.status_code == 200, r.text
+        return {a["id"] for a in r.json()}
+
+    async def test_filter_by_farm(self, client, world):
+        assert await self._ids(client, farm_id=str(world["f1"].id)) == {str(world["a1"].id), str(world["a3"].id)}
+
+    async def test_filter_by_outbreak(self, client, world):
+        assert await self._ids(client, outbreak_id=str(world["o2"].id)) == {str(world["a3"].id), str(world["a4"].id)}
+
+    async def test_filter_by_status(self, client, world):
+        assert await self._ids(client, status="failed") == {str(world["a4"].id)}
+        assert await self._ids(client, status="sent") == {str(world["a1"].id)}
+
+    async def test_filter_by_risk_level(self, client, world):
+        assert await self._ids(client, risk_level="high") == {str(world["a3"].id), str(world["a4"].id)}
+
+    async def test_combined_filters(self, client, world):
+        got = await self._ids(client, outbreak_id=str(world["o2"].id), risk_level="high", status="failed")
+        assert got == {str(world["a4"].id)}
+        assert await self._ids(client, outbreak_id=str(world["o1"].id), risk_level="high") == set()
+
+    async def test_filter_with_unknown_ids_returns_empty(self, client, world):
+        assert await self._ids(client, farm_id=str(uuid.uuid4())) == set()
+
+    @pytest.mark.parametrize("params", [{"status": "done"}, {"risk_level": "extreme"},
+                                        {"farm_id": "abc"}, {"outbreak_id": "abc"}])
+    async def test_invalid_filter_values_return_422(self, client, params):
+        assert (await client.get(ALERTS, params=params)).status_code == 422
+
+
+# --------------------------------------------------------------------------- #
+# GET / POST / PUT / PATCH / DELETE /alerts/{id}
+# --------------------------------------------------------------------------- #
+class TestAlertCrud:
+    async def test_get_alert(self, client, make_farm, make_outbreak, make_alert):
+        alert = await make_alert(await make_outbreak(), await make_farm(), message="Nội dung")
+        r = await client.get(f"{ALERTS}/{alert.id}")
+        assert r.status_code == 200
+        assert r.json()["id"] == str(alert.id) and r.json()["message"] == "Nội dung"
+
+    async def test_get_unknown_and_malformed(self, client):
+        assert (await client.get(f"{ALERTS}/{uuid.uuid4()}")).status_code == 404
+        assert (await client.get(f"{ALERTS}/abc")).status_code == 422
+
+    # ---- tạo thủ công ----
+    async def _payload(self, outbreak, farm, **kw):
+        data = {"outbreak_id": str(outbreak.id), "farm_id": str(farm.id),
+                "risk_level": "high", "message": "Cảnh báo thủ công"}
+        data.update(kw)
+        return data
+
+    async def test_create_manual_alert_computes_distance(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm("A", **point_at(north_km=2.5))
+        r = await client.post(ALERTS, json=await self._payload(outbreak, farm))
+        assert r.status_code == 201
+        body = r.json()
+        assert body["distance_km"] == pytest.approx(2.5, rel=0.01)
+        assert body["risk_level"] == "high" and body["message"] == "Cảnh báo thủ công"
+        assert body["status"] == "pending" and body["sent_at"] is None
+
+    async def test_create_default_risk_level_is_medium(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        payload = await self._payload(outbreak, farm)
+        payload.pop("risk_level")
+        assert (await client.post(ALERTS, json=payload)).json()["risk_level"] == "medium"
+
+    async def test_create_for_inactive_farm_still_computes_distance(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        farm = await make_farm(is_active=False, **point_at(north_km=3.0))
+        body = (await client.post(ALERTS, json=await self._payload(outbreak, farm))).json()
+        assert body["distance_km"] == pytest.approx(3.0, rel=0.01)
+
+    async def test_create_for_farm_without_location_has_zero_distance(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm(with_location=False)
+        assert (await client.post(ALERTS, json=await self._payload(outbreak, farm))).json()["distance_km"] == 0.0
+
+    async def test_create_duplicate_returns_409(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        assert (await client.post(ALERTS, json=await self._payload(outbreak, farm))).status_code == 201
+        assert (await client.post(ALERTS, json=await self._payload(outbreak, farm))).status_code == 409
+        assert len((await client.get(ALERTS)).json()) == 1
+
+    async def test_create_after_generate_returns_409(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm("A", **point_at(north_km=1.0))
+        await client.post(generate_url(outbreak))
+        assert (await client.post(ALERTS, json=await self._payload(outbreak, farm))).status_code == 409
+
+    async def test_create_with_unknown_outbreak_or_farm_returns_404(self, client, make_farm, make_outbreak):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        bad_outbreak = await self._payload(outbreak, farm, outbreak_id=str(uuid.uuid4()))
+        bad_farm = await self._payload(outbreak, farm, farm_id=str(uuid.uuid4()))
+        assert (await client.post(ALERTS, json=bad_outbreak)).status_code == 404
+        assert (await client.post(ALERTS, json=bad_farm)).status_code == 404
+
+    @pytest.mark.parametrize("override", [
+        {"message": "x"}, {"risk_level": "extreme"}, {"farm_id": "abc"}, {"outbreak_id": "abc"},
+        {"status": "sent"}, {"distance_km": 1.0},
+    ], ids=["message ngắn", "risk sai", "farm_id sai", "outbreak_id sai", "status lạ", "distance lạ"])
+    async def test_create_invalid_payload_returns_422(self, client, make_farm, make_outbreak, override):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        r = await client.post(ALERTS, json=await self._payload(outbreak, farm, **override))
+        assert r.status_code == 422
+
+    @pytest.mark.parametrize("missing", ["outbreak_id", "farm_id", "message"])
+    async def test_create_missing_required_field_returns_422(self, client, make_farm, make_outbreak, missing):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        payload = await self._payload(outbreak, farm)
+        payload.pop(missing)
+        assert (await client.post(ALERTS, json=payload)).status_code == 422
+
+    # ---- acknowledge ----
+    @pytest.mark.parametrize("initial", list(AlertStatus), ids=[s.value for s in AlertStatus])
+    async def test_acknowledge_from_any_status(self, client, make_farm, make_outbreak, make_alert, initial):
+        alert = await make_alert(await make_outbreak(), await make_farm(), status=initial)
+        r = await client.patch(f"{ALERTS}/{alert.id}/acknowledge")
+        assert r.status_code == 200 and r.json()["status"] == "acknowledged"
+
+    async def test_acknowledge_is_persisted_and_idempotent(self, client, make_farm, make_outbreak, make_alert):
+        alert = await make_alert(await make_outbreak(), await make_farm())
+        assert (await client.patch(f"{ALERTS}/{alert.id}/acknowledge")).status_code == 200
+        assert (await client.patch(f"{ALERTS}/{alert.id}/acknowledge")).status_code == 200
+        assert (await client.get(f"{ALERTS}/{alert.id}")).json()["status"] == "acknowledged"
+
+    async def test_acknowledge_keeps_sent_at_and_other_fields(self, client, make_farm, make_outbreak, make_alert):
+        sent = datetime(2026, 5, 1, 3, 0, tzinfo=timezone.utc)
+        alert = await make_alert(await make_outbreak(), await make_farm(), status=AlertStatus.SENT,
+                                 sent_at=sent, message="Giữ nguyên", risk_level=RiskLevel.CRITICAL)
+        body = (await client.patch(f"{ALERTS}/{alert.id}/acknowledge")).json()
+        assert datetime.fromisoformat(body["sent_at"]) == sent
+        assert body["message"] == "Giữ nguyên" and body["risk_level"] == "critical"
+
+    async def test_acknowledge_unknown_and_malformed(self, client):
+        assert (await client.patch(f"{ALERTS}/{uuid.uuid4()}/acknowledge")).status_code == 404
+        assert (await client.patch(f"{ALERTS}/abc/acknowledge")).status_code == 422
+
+    # ---- update ----
+    async def test_update_alert(self, client, make_farm, make_outbreak, make_alert):
+        alert = await make_alert(await make_outbreak(), await make_farm())
+        r = await client.put(f"{ALERTS}/{alert.id}", json={
+            "message": "Nội dung mới", "risk_level": "critical", "status": "sent"})
+        body = r.json()
+        assert r.status_code == 200
+        assert (body["message"], body["risk_level"], body["status"]) == ("Nội dung mới", "critical", "sent")
+
+    async def test_update_partial_keeps_other_fields(self, client, make_farm, make_outbreak, make_alert):
+        alert = await make_alert(await make_outbreak(), await make_farm(), message="Cũ", risk_level=RiskLevel.LOW)
+        body = (await client.put(f"{ALERTS}/{alert.id}", json={"message": "Mới"})).json()
+        assert body["message"] == "Mới" and body["risk_level"] == "low"
+
+    async def test_update_empty_body_changes_nothing(self, client, make_farm, make_outbreak, make_alert):
+        alert = await make_alert(await make_outbreak(), await make_farm(), message="Cũ")
+        r = await client.put(f"{ALERTS}/{alert.id}", json={})
+        assert r.status_code == 200 and r.json()["message"] == "Cũ"
+
+    @pytest.mark.parametrize("body", [{"message": "x"}, {"risk_level": "extreme"}, {"status": "done"},
+                                      {"distance_km": 3}, {"farm_id": str(uuid.uuid4())}],
+                             ids=["message ngắn", "risk sai", "status sai", "distance lạ", "farm_id lạ"])
+    async def test_update_invalid_returns_422(self, client, make_farm, make_outbreak, make_alert, body):
+        alert = await make_alert(await make_outbreak(), await make_farm())
+        assert (await client.put(f"{ALERTS}/{alert.id}", json=body)).status_code == 422
+
+    async def test_update_unknown_and_malformed(self, client):
+        assert (await client.put(f"{ALERTS}/{uuid.uuid4()}", json={"message": "abc"})).status_code == 404
+        assert (await client.put(f"{ALERTS}/abc", json={"message": "abc"})).status_code == 422
+
+    # ---- delete ----
+    async def test_delete_alert(self, client, make_farm, make_outbreak, make_alert):
+        outbreak, farm = await make_outbreak(), await make_farm()
+        alert = await make_alert(outbreak, farm)
+        r = await client.delete(f"{ALERTS}/{alert.id}")
+        assert r.status_code == 204 and r.content == b""
+        assert (await client.get(f"{ALERTS}/{alert.id}")).status_code == 404
+        assert (await client.delete(f"{ALERTS}/{alert.id}")).status_code == 404
+        # farm và ổ dịch vẫn còn
+        assert (await client.get(f"/api/v1/farms/{farm.id}")).status_code == 200
+        assert (await client.get(f"{OUTBREAKS}/{outbreak.id}")).status_code == 200
+
+    async def test_delete_malformed_id(self, client):
+        assert (await client.delete(f"{ALERTS}/abc")).status_code == 422
+
+    async def test_alert_can_be_regenerated_after_delete(self, client, make_farm, make_outbreak):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        [alert] = (await client.post(generate_url(outbreak))).json()
+        await client.delete(f"{ALERTS}/{alert['id']}")
+        assert len((await client.post(generate_url(outbreak))).json()) == 1
+
+
+# --------------------------------------------------------------------------- #
+# Luồng đầu-cuối: tạo ổ dịch mới -> cảnh báo trang trại gần
+# --------------------------------------------------------------------------- #
+class TestEndToEndFlow:
+    async def test_new_outbreak_alerts_nearby_farms(self, client):
+        from tests.helpers import farm_payload, outbreak_payload
+
+        near_loc, far_loc = point_at(north_km=2.0), point_at(north_km=20.0)
+        for name, loc in (("Trại gần", near_loc), ("Trại xa", far_loc)):
+            r = await client.post("/api/v1/farms", json=farm_payload(
+                name=name, location={"latitude": loc["lat"], "longitude": loc["lon"]}))
+            assert r.status_code == 201
+
+        outbreak = (await client.post(OUTBREAKS, json=outbreak_payload())).json()
+        nearby = (await client.get(f"{OUTBREAKS}/{outbreak['id']}/nearby-farms")).json()
+        assert [i["farm"]["name"] for i in nearby] == ["Trại gần"]
+
+        alerts = (await client.post(f"{ALERTS}/outbreaks/{outbreak['id']}/generate")).json()
+        assert len(alerts) == 1 and alerts[0]["risk_level"] == "high"
+        assert alerts[0]["farm_id"] == nearby[0]["farm"]["id"]
+
+        ack = await client.patch(f"{ALERTS}/{alerts[0]['id']}/acknowledge")
+        assert ack.json()["status"] == "acknowledged"
+        assert (await client.post(f"{ALERTS}/outbreaks/{outbreak['id']}/generate")).json() == []

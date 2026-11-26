@@ -4,7 +4,7 @@ import secrets
 from pathlib import Path
 from urllib.parse import urlparse
 
-from pydantic import field_validator, model_validator
+from pydantic import SecretStr, field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 _BACKEND_DIR = Path(__file__).resolve().parents[2]
@@ -24,6 +24,8 @@ class Settings(BaseSettings):
     PROJECT_NAME: str = "Poultry Disease Warning System"
     VERSION: str = "0.1.0"
     DESCRIPTION: str = "Hệ thống cảnh báo dịch bệnh gia cầm"
+    GEOCODING_PROVIDER: str = "disabled"
+    GEOAPIFY_API_KEY: SecretStr = SecretStr("")
 
     # --- Database ---
     DATABASE_URL: str = "postgresql+asyncpg://postgres:postgres@localhost:5432/poultry_disease"

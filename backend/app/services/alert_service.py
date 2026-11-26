@@ -7,6 +7,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.alert import Alert
 from app.models.enums import AlertStatus, OutbreakStatus, RiskLevel
 from app.models.outbreak import Outbreak
+from app.services.in_app_notification_service import add_notification
 from app.services.notification_service import Notifier, get_default_notifier
 from app.services.risk_service import assess_risk, distance_risk
 from app.services.spatial_service import find_farms_within_radius
@@ -82,6 +83,14 @@ async def generate_alerts_for_outbreak(
 
     for alert in created:
         farm = next(f for f, _ in farms if f.id == alert.farm_id)
+        if farm.owner_user_id:
+            add_notification(
+                db,
+                farm.owner_user_id,
+                "CẢNH BÁO DỊCH BỆNH TRONG BÁN KÍNH",
+                f"{alert.message} Trang trại nằm trong bán kính cảnh báo {outbreak.radius_km:g} km.",
+                "disease_alert", "alert", alert.id,
+            )
         try:
             await notifier.send(alert, farm)
             alert.status = AlertStatus.SENT

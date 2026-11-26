@@ -1,25 +1,25 @@
 import { useEffect, useState } from 'react'
 import {
   administrativeLabel,
-  communeFocus,
   getCommunes,
   getProvinces,
-  provinceFocus,
 } from '../services/administrativeGeographyService'
 
 function uniqueNames(items) {
   return [...new Set(items.filter(Boolean))].sort((a, b) => a.localeCompare(b, 'vi'))
 }
 
-export default function AddressFields({ value, onChange, knownAddresses = [], idPrefix = 'address', onLocationFocus }) {
+export default function AddressFields({ value, onChange, knownAddresses = [], idPrefix = 'address' }) {
   const [provinces, setProvinces] = useState([])
   const [communes, setCommunes] = useState([])
   const [loading, setLoading] = useState(true)
   const [loadingCommunes, setLoadingCommunes] = useState(false)
   const [error, setError] = useState('')
-  const [provinceCode, setProvinceCode] = useState('')
-  const [communeCode, setCommuneCode] = useState('')
   const [customHamlet, setCustomHamlet] = useState(false)
+  const provinceCode = String(provinces.find((item) => administrativeLabel(item) === value.province)?.code ?? '')
+  const [wardProvince, setWardProvince] = useState('')
+  const visibleCommunes = wardProvince === provinceCode ? communes : []
+  const communeCode = String(visibleCommunes.find((item) => administrativeLabel(item) === value.commune)?.code ?? '')
 
   useEffect(() => {
     let active = true
@@ -31,42 +31,35 @@ export default function AddressFields({ value, onChange, knownAddresses = [], id
   }, [])
 
   useEffect(() => {
-    if (value.province) return
-    setProvinceCode('')
-    setCommuneCode('')
-    setCommunes([])
-    setCustomHamlet(false)
-  }, [value.province])
+    let active = true
+    if (!provinceCode) {
+      setLoadingCommunes(false)
+      return
+    }
+    setLoadingCommunes(true)
+    getCommunes(provinceCode)
+      .then((items) => {
+        if (!active) return
+        setCommunes(items)
+        setWardProvince(provinceCode)
+      })
+      .catch(() => {
+        if (active) setError('Không tải được danh sách xã/phường. Vui lòng thử lại hoặc nhập địa chỉ thủ công.')
+      })
+      .finally(() => { if (active) setLoadingCommunes(false) })
+    return () => { active = false }
+  }, [provinceCode])
 
-  const chooseProvince = async (event) => {
+  const chooseProvince = (event) => {
     const item = provinces.find((province) => String(province.code) === event.target.value)
-    setProvinceCode(item ? String(item.code) : '')
-    setCommuneCode('')
-    setCommunes([])
     setCustomHamlet(false)
     onChange({ province: item ? administrativeLabel(item) : '', district: '', commune: '', hamlet: '' })
-    onLocationFocus?.(provinceFocus(item))
-    if (!item) return
-
-    setLoadingCommunes(true)
-    setError('')
-    try {
-      setCommunes(await getCommunes(item.code))
-    } catch {
-      setError('Không tải được danh sách xã/phường. Vui lòng thử lại hoặc nhập địa chỉ thủ công.')
-    } finally {
-      setLoadingCommunes(false)
-    }
   }
 
   const chooseCommune = (event) => {
-    const item = communes.find((commune) => String(commune.code) === event.target.value)
-    setCommuneCode(item ? String(item.code) : '')
+    const item = visibleCommunes.find((commune) => String(commune.code) === event.target.value)
     setCustomHamlet(false)
     onChange({ district: '', commune: item ? administrativeLabel(item) : '', hamlet: '' })
-    onLocationFocus?.(item
-      ? communeFocus(item)
-      : provinceFocus(provinces.find((province) => String(province.code) === provinceCode)))
   }
 
   const hamlets = uniqueNames(knownAddresses
@@ -100,7 +93,7 @@ export default function AddressFields({ value, onChange, knownAddresses = [], id
           <label htmlFor={`${idPrefix}-commune`}>Xã / phường / đặc khu</label>
           <select id={`${idPrefix}-commune`} value={communeCode} onChange={chooseCommune} disabled={!provinceCode || loadingCommunes} required>
             <option value="">{loadingCommunes ? 'Đang tải xã/phường…' : 'Chọn xã/phường'}</option>
-            {communes.map((item) => <option key={item.code} value={item.code}>{administrativeLabel(item)}</option>)}
+            {visibleCommunes.map((item) => <option key={item.code} value={item.code}>{administrativeLabel(item)}</option>)}
           </select>
         </div>
         <div className="field">

@@ -13,7 +13,8 @@ from app.models.farm import Farm
 from app.models.user import User
 from app.schemas.farm import FarmCreate, FarmResponse, FarmUpdate
 from app.schemas.user import UserResponse
-from app.utils.geo import location_to_geometry
+from app.services.administrative_boundaries import validate_location
+from app.utils.geo import geometry_to_location, location_to_geometry
 
 farm_router = APIRouter(prefix="/farms")
 
@@ -42,6 +43,7 @@ async def _resolve_owner_id(db: AsyncSession, email: str | None) -> uuid.UUID | 
     dependencies=[Depends(require_staff)],
 )
 async def create_farm(payload: FarmCreate, db: AsyncSession = Depends(get_db)):
+    await validate_location(payload.province, payload.commune, payload.location.model_dump())
     data = payload.model_dump(exclude={"location", "owner_user_email"})
     farm = Farm(
         **data,
@@ -94,6 +96,11 @@ async def get_farm(
 async def update_farm(farm_id: uuid.UUID, payload: FarmUpdate, db: AsyncSession = Depends(get_db)):
     farm = await _get_or_404(db, farm_id)
     data = payload.model_dump(exclude_unset=True, exclude={"location", "owner_user_email"})
+    if payload.location is not None or {"province", "commune"} & data.keys():
+        await validate_location(
+            data.get("province", farm.province), data.get("commune", farm.commune),
+            payload.location.model_dump() if payload.location else geometry_to_location(farm.location),
+        )
     for key, value in data.items():
         setattr(farm, key, value)
     if "owner_user_email" in payload.model_fields_set:

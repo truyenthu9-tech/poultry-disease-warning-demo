@@ -1,4 +1,5 @@
 import { useEffect } from 'react'
+import { geoJSON } from 'leaflet'
 import { Circle, CircleMarker, MapContainer, Popup, TileLayer, useMap, useMapEvents } from 'react-leaflet'
 import 'leaflet/dist/leaflet.css'
 import { outbreakStatusLabel, poultryLabel, riskColor, riskLabel } from '../utils/labels'
@@ -26,6 +27,7 @@ function FocusAdministrativeArea({ focus }) {
   useEffect(() => {
     if (focus?.center && Number.isFinite(focus.zoom)) {
       map.flyTo(focus.center, focus.zoom, { duration: 1.1 })
+      return () => map.stop()
     }
   }, [focus?.key, focus?.center, focus?.zoom, map])
   return null
@@ -39,12 +41,25 @@ function ClickToPick({ onPick }) {
   return null
 }
 
+function AdministrativeBoundary({ boundary }) {
+  const map = useMap()
+  useEffect(() => {
+    const selected = boundary.features.at(-1)
+    const layer = geoJSON(selected, {
+      interactive: false, color: '#2563eb', weight: 2, fillOpacity: 0.08,
+    }).addTo(map)
+    map.fitBounds(layer.getBounds(), { padding: [20, 20], maxZoom: 16 })
+    return () => { layer.remove() }
+  }, [boundary, map])
+  return null
+}
+
 /**
  * Bản đồ trang trại và ổ dịch.
  * farms, outbreaks: danh sách lấy từ API, mỗi phần tử có location {latitude, longitude}
  * picked: điểm đang chọn {latitude, longitude}, onPick: hàm gọi khi bấm lên bản đồ
  */
-export default function MapView({ farms = [], outbreaks = [], height = 480, picked, onPick, focus }) {
+export default function MapView({ farms = [], outbreaks = [], height = 480, picked, onPick, focus, boundary }) {
   const farmList = farms.filter(hasLocation)
   const outbreakList = outbreaks.filter(hasLocation)
   const pickedPoint = picked && Number.isFinite(picked.latitude) && Number.isFinite(picked.longitude)
@@ -60,7 +75,9 @@ export default function MapView({ farms = [], outbreaks = [], height = 480, pick
           attribution='&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a>'
           url="https://tile.openstreetmap.org/{z}/{x}/{y}.png"
         />
-        {!pickedPoint && !focus?.center && <FitBounds points={points} />}
+        {boundary ? <AdministrativeBoundary boundary={boundary} /> : <>
+          {!onPick && !pickedPoint && !focus?.center && <FitBounds points={points} />}
+        </>}
         <FocusAdministrativeArea focus={focus} />
         {onPick && <ClickToPick onPick={onPick} />}
 

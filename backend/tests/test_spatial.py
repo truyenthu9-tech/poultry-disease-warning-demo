@@ -1,371 +1,244 @@
-"""Tests for spatial/geo utilities and spatial queries."""
+"""Test truy vấn không gian (SPEC mục 7): ST_DWithin / ST_Distance trên geography, đơn vị km."""
+import math
+import uuid
 
 import pytest
-from geoalchemy2 import WKTElement
-from shapely.geometry import Point
 
-from app.utils.geo import (
-    lonlat_to_point,
-    point_to_lonlat,
-    calculate_distance_km,
-    is_within_radius,
-    create_buffer_polygon,
-    validate_coordinates,
-    format_coordinates,
-)
 from app.models.farm import Farm
-from app.models.outbreak import Outbreak
+from app.services.spatial_service import find_farms_within_radius
+from tests.helpers import CENTER_LAT, CENTER_LON, haversine_km, point_at
 
 
-class TestGeoUtils:
-    """Test core geo utility functions."""
+class TestFindFarmsWithinRadius:
+    async def test_returns_farm_entities_and_float_km(self, db_session, make_farm):
+        await make_farm("A", **point_at(north_km=2.0))
+        [(farm, dist)] = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        assert isinstance(farm, Farm) and farm.name == "A"
+        assert isinstance(dist, float)
 
-    def test_lonlat_to_point(self):
-        """Test converting lon/lat to WKTElement."""
-        point = lonlat_to_point(105.85, 21.03)
-        assert isinstance(point, WKTElement)
-        assert point.srid == 4326
-        # Check WKT format
-        wkt = str(point.data)
-        assert "POINT" in wkt.upper()
-        assert "105.85" in wkt
-        assert "21.03" in wkt
+    async def test_inside_radius_sorted_nearest_first(self, db_session, make_farm):
+        await make_farm("4km", **point_at(north_km=4.0))
+        await make_farm("0.5km", **point_at(north_km=0.5))
+        await make_farm("2km", **point_at(north_km=2.0))
+        await make_farm("6km", **point_at(north_km=6.0))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        assert [f.name for f, _ in result] == ["0.5km", "2km", "4km"]
+        assert [d for _, d in result] == pytest.approx([0.5, 2.0, 4.0], rel=0.01)
 
-    def test_point_to_lonlat(self):
-        """Test converting WKTElement back to lon/lat."""
-        point = lonlat_to_point(105.85, 21.03)
-        lon, lat = point_to_lonlat(point)
-        assert abs(lon - 105.85) < 0.0001
-        assert abs(lat - 21.03) < 0.0001
+    async def test_distance_is_in_kilometres(self, db_session, make_farm):
+        await make_farm("A", **point_at(north_km=2.0))
+        [(_, dist)] = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        assert 1.9 < dist < 2.1  # không phải mét (2000) cũng không phải độ (0.018)
 
-    def test_roundtrip_lonlat_point_lonlat(self):
-        """Test round-trip conversion preserves coordinates."""
-        original_lon, original_lat = 106.6297, 10.8231  # Ho Chi Minh City
-        point = lonlat_to_point(original_lon, original_lat)
-        result_lon, result_lat = point_to_lonlat(point)
-        assert abs(result_lon - original_lon) < 0.00001
-        assert abs(result_lat - original_lat) < 0.00001
+    async def test_radius_is_kilometres_not_degrees(self, db_session, make_farm):
+        """Bán kính 5 tính theo độ sẽ phủ cả nghìn km; theo km thì trại 6 km phải bị loại."""
+        await make_farm("6km", **point_at(north_km=6.0))
+        assert await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0) == []
+        assert len(await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 7.0)) == 1
 
-    def test_calculate_distance_km_same_point(self):
-        """Distance from a point to itself should be 0."""
-        dist = calculate_distance_km(105.85, 21.03, 105.85, 21.03)
-        assert dist == 0.0
+    async def test_east_west_distance_uses_metres_not_degrees(self, db_session, make_farm):
+        await make_farm("đông 4.5", **point_at(east_km=4.5))
+        await make_farm("tây 4.5", **point_at(east_km=-4.5))
+        await make_farm("đông 5.5", **point_at(east_km=5.5))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        assert sorted(f.name for f, _ in result) == ["tây 4.5", "đông 4.5"]
+        assert [d for _, d in result] == pytest.approx([4.5, 4.5], rel=0.01)
 
-    def test_calculate_distance_km_hanoi_to_hcmc(self):
-        """Test distance between Hanoi and Ho Chi Minh City (~1150 km)."""
-        # Hanoi: 105.85, 21.03
-        # HCMC: 106.63, 10.82
-        dist = calculate_distance_km(105.85, 21.03, 106.63, 10.82)
-        # Approximate great-circle distance
-        assert 1100 < dist < 1200
+    async def test_search_area_is_a_circle_not_a_bounding_box(self, db_session, make_farm):
+        await make_farm("chéo 4.24", **point_at(north_km=3.0, east_km=3.0))
+        await make_farm("chéo 5.66", **point_at(north_km=4.0, east_km=4.0))  # mỗi trục < 5 km
+        names = [f.name for f, _ in await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)]
+        assert names == ["chéo 4.24"]
 
-    def test_calculate_distance_km_short_distance(self):
-        """Test short distance calculation (~1 km)."""
-        # Two points ~1km apart in Hanoi
-        dist = calculate_distance_km(105.85, 21.03, 105.86, 21.03)
-        assert 0.8 < dist < 1.2
+    async def test_query_point_uses_lon_lat_order(self, db_session, make_farm):
+        """Trại đặt đúng tại tâm phải tìm thấy với bán kính rất nhỏ (nếu đảo trục sẽ lệch hàng trăm km)."""
+        await make_farm("A", lat=CENTER_LAT, lon=CENTER_LON)
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 0.5)
+        assert [f.name for f, _ in result] == ["A"]
 
-    def test_calculate_distance_km_symmetry(self):
-        """Distance should be symmetric."""
-        dist1 = calculate_distance_km(105.85, 21.03, 106.63, 10.82)
-        dist2 = calculate_distance_km(106.63, 10.82, 105.85, 21.03)
-        assert abs(dist1 - dist2) < 0.001
+    async def test_coincident_point_has_zero_distance(self, db_session, make_farm):
+        await make_farm("A", lat=CENTER_LAT, lon=CENTER_LON)
+        [(_, dist)] = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 0.001)
+        assert dist == pytest.approx(0.0, abs=1e-6)
 
-    def test_is_within_radius_true(self):
-        """Test point within radius returns True."""
-        # Point at center
-        assert is_within_radius(105.85, 21.03, 105.85, 21.03, 10.0) is True
-        # Point 5km away, radius 10km
-        assert is_within_radius(105.85, 21.03, 105.90, 21.03, 10.0) is True
+    async def test_inactive_farms_excluded_by_default(self, db_session, make_farm):
+        await make_farm("active", **point_at(north_km=1.0))
+        await make_farm("inactive", is_active=False, **point_at(north_km=2.0))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        assert [f.name for f, _ in result] == ["active"]
 
-    def test_is_within_radius_false(self):
-        """Test point outside radius returns False."""
-        # Point 15km away, radius 10km
-        assert is_within_radius(105.85, 21.03, 106.00, 21.03, 10.0) is False
+    async def test_only_active_false_includes_inactive_farms(self, db_session, make_farm):
+        await make_farm("active", **point_at(north_km=1.0))
+        await make_farm("inactive", is_active=False, **point_at(north_km=2.0))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0, only_active=False)
+        assert [f.name for f, _ in result] == ["active", "inactive"]
 
-    def test_is_within_radius_boundary(self):
-        """Test point exactly at radius boundary."""
-        # This is approximate - depends on exact distance calculation
-        # Use a known distance
-        center_lon, center_lat = 105.85, 21.03
-        # Point ~5km east
-        point_lon, point_lat = 105.90, 21.03
-        dist = calculate_distance_km(center_lon, center_lat, point_lon, point_lat)
-        # At exact radius
-        assert is_within_radius(center_lon, center_lat, point_lon, point_lat, dist) is True
-        # Just outside
-        assert is_within_radius(center_lon, center_lat, point_lon, point_lat, dist - 0.001) is False
+    async def test_farms_without_location_are_ignored(self, db_session, make_farm):
+        await make_farm("không toạ độ", with_location=False)
+        await make_farm("có toạ độ", **point_at(north_km=1.0))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 500.0, only_active=False)
+        assert [f.name for f, _ in result] == ["có toạ độ"]
 
-    def test_create_buffer_polygon(self):
-        """Test creating a circular buffer polygon."""
-        polygon = create_buffer_polygon(105.85, 21.03, 5.0)  # 5km radius
-        assert polygon is not None
-        assert polygon.srid == 4326
-        wkt = str(polygon.data)
-        assert "POLYGON" in wkt.upper()
+    async def test_empty_database(self, db_session):
+        assert await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0) == []
 
-    def test_validate_coordinates_valid(self):
-        """Test validation of valid coordinates."""
-        # Valid Vietnam coordinates
-        assert validate_coordinates(105.85, 21.03) is True
-        assert validate_coordinates(106.63, 10.82) is True
-        assert validate_coordinates(108.0, 16.0) is True  # Central Vietnam
-        # Edge cases
-        assert validate_coordinates(-180, -90) is True
-        assert validate_coordinates(180, 90) is True
-        assert validate_coordinates(0, 0) is True
+    async def test_nothing_in_radius(self, db_session, make_farm):
+        await make_farm("xa", **point_at(north_km=50.0))
+        assert await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0) == []
 
-    def test_validate_coordinates_invalid(self):
-        """Test validation rejects invalid coordinates."""
-        # Longitude out of range
-        assert validate_coordinates(181, 0) is False
-        assert validate_coordinates(-181, 0) is False
-        # Latitude out of range
-        assert validate_coordinates(0, 91) is False
-        assert validate_coordinates(0, -91) is False
-        # Both invalid
-        assert validate_coordinates(200, 100) is False
+    async def test_large_radius_includes_everything_nearest_first(self, db_session, make_farm):
+        for km in (30, 10, 20):
+            await make_farm(f"{km}km", **point_at(north_km=km))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 500.0)
+        assert [f.name for f, _ in result] == ["10km", "20km", "30km"]
 
-    def test_format_coordinates(self):
-        """Test coordinate formatting."""
-        formatted = format_coordinates(105.8542, 21.0285)
-        assert formatted == "105.8542, 21.0285"
-        # Test rounding
-        formatted = format_coordinates(105.8542123, 21.0285123, precision=4)
-        assert formatted == "105.8542, 21.0285"
+    async def test_long_distance_matches_independent_haversine(self, db_session, make_farm):
+        """Hà Nội -> Hải Phòng (~89 km): bán kính 100 km thấy, 80 km không thấy."""
+        hanoi, haiphong = (21.0285, 105.8542), (20.8449, 106.6881)
+        await make_farm("Hải Phòng", lat=haiphong[0], lon=haiphong[1])
+        expected = haversine_km(*hanoi, *haiphong)
+        [(_, dist)] = await find_farms_within_radius(db_session, *hanoi, 100.0)
+        assert dist == pytest.approx(expected, rel=0.01)
+        assert await find_farms_within_radius(db_session, *hanoi, 80.0) == []
 
-
-class TestFarmSpatialQueries:
-    """Test spatial queries on Farm model (requires database)."""
-
-    @pytest.mark.asyncio
-    async def test_farm_creation_with_location(self, db_session):
-        """Test creating a farm with GPS location."""
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi, Vietnam",
-            capacity=10000,
-            farm_type="broiler",
-            contact_phone="0123456789",
+    async def test_many_farms_membership_and_order_match_geometry(self, db_session, make_farm):
+        offsets = [(0.2, 0.3), (1.5, -1.0), (-2.0, 2.5), (3.0, 3.5), (-3.5, -3.0),
+                   (4.0, 4.0), (0.0, -5.5), (7.0, 0.0), (-1.0, -1.0)]
+        for i, (n, e) in enumerate(offsets):
+            await make_farm(f"F{i}", **point_at(north_km=n, east_km=e))
+        result = await find_farms_within_radius(db_session, CENTER_LAT, CENTER_LON, 5.0)
+        expected = sorted(
+            ((f"F{i}", math.hypot(n, e)) for i, (n, e) in enumerate(offsets) if math.hypot(n, e) < 5.0),
+            key=lambda item: item[1],
         )
-        db_session.add(farm)
-        await db_session.commit()
-        await db_session.refresh(farm)
-
-        assert farm.id is not None
-        assert farm.location is not None
-        lon, lat = point_to_lonlat(farm.location)
-        assert abs(lon - 105.85) < 0.0001
-        assert abs(lat - 21.03) < 0.0001
-
-    @pytest.mark.asyncio
-    async def test_farm_nearby_query(self, db_session, test_user):
-        """Test querying farms within radius."""
-        # Create farms at different distances from Hanoi center (105.85, 21.03)
-        farms_data = [
-            ("Farm Center", 105.85, 21.03),      # 0 km
-            ("Farm Near", 105.86, 21.03),        # ~1 km
-            ("Farm Medium", 105.90, 21.03),      # ~5 km
-            ("Farm Far", 106.00, 21.03),         # ~15 km
-            ("Farm Very Far", 106.63, 10.82),    # ~1150 km (HCMC)
-        ]
-
-        for name, lon, lat in farms_data:
-            farm = Farm(
-                name=name,
-                location=lonlat_to_point(lon, lat),
-                address=f"Address for {name}",
-                capacity=5000,
-                farm_type="layer",
-                owner_id=test_user.id,
-                contact_phone="0123456789",
-            )
-            db_session.add(farm)
-
-        await db_session.commit()
-
-        # Query farms within 10km of Hanoi center
-        from sqlalchemy import select
-        from app.utils.geo import create_buffer_polygon
-
-        buffer = create_buffer_polygon(105.85, 21.03, 10.0)
-        stmt = select(Farm).where(Farm.location.ST_Within(buffer))
-        result = await db_session.execute(stmt)
-        nearby_farms = result.scalars().all()
-
-        # Should find 3 farms (center, near, medium)
-        assert len(nearby_farms) == 3
-        farm_names = {f.name for f in nearby_farms}
-        assert "Farm Center" in farm_names
-        assert "Farm Near" in farm_names
-        assert "Farm Medium" in farm_names
-        assert "Farm Far" not in farm_names
-        assert "Farm Very Far" not in farm_names
+        assert [f.name for f, _ in result] == [name for name, _ in expected]
+        assert [d for _, d in result] == pytest.approx([d for _, d in expected], rel=0.01)
 
 
-class TestOutbreakSpatialQueries:
-    """Test spatial queries on Outbreak model."""
+class TestFarmsAroundEndpoint:
+    URL = "/api/v1/geo/farms/around"
 
-    @pytest.mark.asyncio
-    async def test_outbreak_nearby_farms(self, db_session, test_user):
-        """Test finding farms near an outbreak."""
-        # Create an outbreak in Hanoi
-        outbreak = Outbreak(
-            disease_name="AIV H5N1",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi, Vietnam",
-            reported_by_id=test_user.id,
-            status="confirmed",
-            severity="high",
-            mortality_count=100,
-            at_risk_count=5000,
-        )
-        db_session.add(outbreak)
+    @staticmethod
+    def here():
+        return {"latitude": CENTER_LAT, "longitude": CENTER_LON}
 
-        # Create farms at various distances
-        farms_data = [
-            ("Farm 1km", 105.86, 21.03),       # very_high risk
-            ("Farm 2km", 105.87, 21.03),       # high risk
-            ("Farm 4km", 105.90, 21.03),       # medium risk
-            ("Farm 7km", 105.95, 21.03),       # low risk
-            ("Farm 15km", 106.05, 21.03),      # outside alert radius
-        ]
+    async def test_returns_nearby_farms_with_distance_sorted(self, client, make_farm):
+        await make_farm("xa", **point_at(north_km=4.0))
+        await make_farm("gần", **point_at(north_km=1.0))
+        await make_farm("ngoài", **point_at(north_km=9.0))
+        r = await client.post(self.URL, json=self.here())
+        assert r.status_code == 200
+        body = r.json()
+        assert [i["farm"]["name"] for i in body] == ["gần", "xa"]
+        assert [i["distance_km"] for i in body] == pytest.approx([1.0, 4.0], rel=0.01)
 
-        for name, lon, lat in farms_data:
-            farm = Farm(
-                name=name,
-                location=lonlat_to_point(lon, lat),
-                address=f"Address for {name}",
-                capacity=5000,
-                farm_type="broiler",
-                owner_id=test_user.id,
-                contact_phone="0123456789",
-                status="active",
-            )
-            db_session.add(farm)
+    async def test_radius_query_param(self, client, make_farm):
+        await make_farm("A", **point_at(north_km=8.0))
+        assert (await client.post(self.URL, json=self.here())).json() == []
+        r = await client.post(self.URL, json=self.here(), params={"radius_km": 10})
+        assert len(r.json()) == 1
 
-        await db_session.commit()
+    async def test_response_item_shape(self, client, make_farm):
+        await make_farm("A", **point_at(north_km=1.0))
+        item = (await client.post(self.URL, json=self.here())).json()[0]
+        assert set(item) == {"farm", "distance_km"}
+        assert set(item["farm"]["location"]) == {"latitude", "longitude"}
+        assert round(item["distance_km"], 3) == item["distance_km"]
 
-        # Query farms within alert radius (default 10km)
-        from app.utils.geo import create_buffer_polygon
-        from sqlalchemy import select, func
+    async def test_inactive_farms_excluded(self, client, make_farm):
+        await make_farm("tắt", is_active=False, **point_at(north_km=1.0))
+        assert (await client.post(self.URL, json=self.here())).json() == []
 
-        alert_radius_km = 10.0
-        buffer = create_buffer_polygon(105.85, 21.03, alert_radius_km)
+    async def test_empty_result(self, client):
+        r = await client.post(self.URL, json=self.here())
+        assert r.status_code == 200 and r.json() == []
 
-        stmt = (
-            select(
-                Farm,
-                func.ST_DistanceSphere(Farm.location, outbreak.location).label("distance_m"),
-            )
-            .where(Farm.location.ST_Within(buffer))
-            .where(Farm.status == "active")
-        )
-        result = await db_session.execute(stmt)
-        nearby_farms = result.all()
+    @pytest.mark.parametrize("body", [
+        {"latitude": 91, "longitude": 0}, {"latitude": 0, "longitude": 181}, {"latitude": 1},
+        {}, "abc",
+    ])
+    async def test_invalid_location_returns_422(self, client, body):
+        assert (await client.post(self.URL, json=body)).status_code == 422
 
-        assert len(nearby_farms) == 4  # Excludes 15km farm
-
-        # Verify distance ordering and risk levels
-        for farm, distance_m in nearby_farms:
-            distance_km = distance_m / 1000
-            if distance_km < 1:
-                risk = "very_high"
-            elif distance_km < 3:
-                risk = "high"
-            elif distance_km < 5:
-                risk = "medium"
-            else:
-                risk = "low"
-            print(f"Farm: {farm.name}, Distance: {distance_km:.2f}km, Risk: {risk}")
+    @pytest.mark.parametrize("radius", [0, -1, 0.001, 501])
+    async def test_invalid_radius_returns_422(self, client, radius):
+        r = await client.post(self.URL, json=self.here(), params={"radius_km": radius})
+        assert r.status_code == 422
 
 
-class TestSpatialEdgeCases:
-    """Test edge cases for spatial operations."""
+class TestNearbyFarmsEndpoint:
+    """GET /api/v1/outbreaks/{id}/nearby-farms?radius_km=5"""
 
-    def test_antimeridian_crossing(self):
-        """Test distance calculation across antimeridian (180/-180)."""
-        # Point near 179°E and 179°W
-        dist = calculate_distance_km(179.0, 0.0, -179.0, 0.0)
-        # Should be ~222 km (2 degrees at equator), not ~39,000 km
-        assert 200 < dist < 250
+    @staticmethod
+    def url(outbreak, **query):
+        qs = "&".join(f"{k}={v}" for k, v in query.items())
+        return f"/api/v1/outbreaks/{outbreak.id}/nearby-farms" + (f"?{qs}" if qs else "")
 
-    def test_poles(self):
-        """Test distance calculation at poles."""
-        # North pole to a point at 89°N
-        dist = calculate_distance_km(0, 90, 0, 89)
-        # ~111 km (1 degree latitude)
-        assert 110 < dist < 112
+    async def test_farms_in_radius_with_distance_sorted_near_to_far(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("4km", **point_at(north_km=4.0))
+        await make_farm("1km", **point_at(north_km=1.0))
+        await make_farm("2.5km", **point_at(east_km=2.5))
+        await make_farm("8km", **point_at(north_km=8.0))
+        r = await client.get(self.url(outbreak))
+        assert r.status_code == 200
+        body = r.json()
+        assert [i["farm"]["name"] for i in body] == ["1km", "2.5km", "4km"]
+        assert [i["distance_km"] for i in body] == pytest.approx([1.0, 2.5, 4.0], rel=0.01)
 
-    def test_invalid_coordinates_raise_error(self):
-        """Test that invalid coordinates in lonlat_to_point raise error."""
-        with pytest.raises(ValueError):
-            lonlat_to_point(200, 0)
-        with pytest.raises(ValueError):
-            lonlat_to_point(0, 100)
+    async def test_custom_radius(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("1km", **point_at(north_km=1.0))
+        await make_farm("8km", **point_at(north_km=8.0))
+        assert len((await client.get(self.url(outbreak, radius_km=0.5))).json()) == 0
+        assert len((await client.get(self.url(outbreak, radius_km=2))).json()) == 1
+        assert len((await client.get(self.url(outbreak, radius_km=10))).json()) == 2
 
-    def test_point_to_lonlat_invalid_input(self):
-        """Test point_to_lonlat with invalid input."""
-        with pytest.raises(ValueError):
-            point_to_lonlat("not a point")
+    async def test_maximum_radius_allowed(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("far", **point_at(north_km=300.0))
+        assert len((await client.get(self.url(outbreak, radius_km=500))).json()) == 1
 
+    async def test_item_shape_and_location(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("A", **point_at(north_km=1.0))
+        item = (await client.get(self.url(outbreak))).json()[0]
+        assert set(item) == {"farm", "distance_km"}
+        assert item["farm"]["name"] == "A"
+        assert set(item["farm"]["location"]) == {"latitude", "longitude"}
+        assert round(item["distance_km"], 3) == item["distance_km"]
 
-# Integration test with actual PostGIS functions
-class TestPostGISIntegration:
-    """Test PostGIS-specific functionality (requires database with PostGIS)."""
+    async def test_inactive_farms_excluded(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("tắt", is_active=False, **point_at(north_km=1.0))
+        assert (await client.get(self.url(outbreak))).json() == []
 
-    @pytest.mark.asyncio
-    async def test_st_distance_sphere_vs_calculate_distance_km(self, db_session):
-        """Compare PostGIS ST_DistanceSphere with our utility function."""
-        from sqlalchemy import select, func
+    async def test_no_farms_returns_empty_list(self, client, make_outbreak):
+        outbreak = await make_outbreak()
+        r = await client.get(self.url(outbreak))
+        assert r.status_code == 200 and r.json() == []
 
-        # Create two test points
-        point1 = lonlat_to_point(105.85, 21.03)
-        point2 = lonlat_to_point(106.63, 10.82)
+    async def test_outbreak_without_location_returns_empty_list(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak(with_location=False)
+        await make_farm("A")
+        r = await client.get(self.url(outbreak))
+        assert r.status_code == 200 and r.json() == []
 
-        # Query PostGIS distance
-        stmt = select(func.ST_DistanceSphere(point1, point2))
-        result = await db_session.execute(stmt)
-        pg_distance_m = result.scalar()
-        pg_distance_km = pg_distance_m / 1000
+    async def test_follows_outbreak_location_after_it_is_moved(self, client, make_outbreak, make_farm):
+        outbreak = await make_outbreak()
+        await make_farm("gần tâm cũ", **point_at(north_km=1.0))
+        far = point_at(north_km=60.0)
+        await client.put(f"/api/v1/outbreaks/{outbreak.id}",
+                         json={"location": {"latitude": far["lat"], "longitude": far["lon"]}})
+        assert (await client.get(self.url(outbreak))).json() == []
 
-        # Our utility function
-        util_distance_km = calculate_distance_km(105.85, 21.03, 106.63, 10.82)
+    async def test_unknown_outbreak_returns_404(self, client):
+        assert (await client.get(f"/api/v1/outbreaks/{uuid.uuid4()}/nearby-farms")).status_code == 404
 
-        # Should be very close (within 1%)
-        diff_pct = abs(pg_distance_km - util_distance_km) / pg_distance_km * 100
-        assert diff_pct < 1.0
+    async def test_malformed_outbreak_id_returns_422(self, client):
+        assert (await client.get("/api/v1/outbreaks/abc/nearby-farms")).status_code == 422
 
-    @pytest.mark.asyncio
-    async def test_st_within_buffer(self, db_session, test_user):
-        """Test ST_Within with buffer polygon."""
-        from app.utils.geo import create_buffer_polygon
-        from sqlalchemy import select
-
-        # Create farm at known location
-        farm = Farm(
-            name="Test Farm",
-            location=lonlat_to_point(105.85, 21.03),
-            address="Hanoi",
-            capacity=1000,
-            farm_type="broiler",
-            owner_id=test_user.id,
-            contact_phone="0123456789",
-        )
-        db_session.add(farm)
-        await db_session.commit()
-
-        # Buffer that includes the farm
-        buffer = create_buffer_polygon(105.85, 21.03, 1.0)  # 1km radius
-        stmt = select(Farm).where(Farm.location.ST_Within(buffer))
-        result = await db_session.execute(stmt)
-        farms = result.scalars().all()
-        assert len(farms) == 1
-
-        # Buffer that excludes the farm
-        buffer = create_buffer_polygon(106.63, 10.82, 1.0)  # HCMC, 1km radius
-        stmt = select(Farm).where(Farm.location.ST_Within(buffer))
-        result = await db_session.execute(stmt)
-        farms = result.scalars().all()
-        assert len(farms) == 0
+    @pytest.mark.parametrize("radius", [0, -1, 501, "abc"])
+    async def test_invalid_radius_returns_422(self, client, make_outbreak, radius):
+        outbreak = await make_outbreak()
+        assert (await client.get(self.url(outbreak, radius_km=radius))).status_code == 422

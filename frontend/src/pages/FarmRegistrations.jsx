@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useState } from 'react'
 import MapView from '../components/MapView'
 import AddressFields from '../components/AddressFields'
+import AddressLookupField from '../components/AddressLookupField'
+import useAdministrativeLocation from '../components/useAdministrativeLocation'
 import farmRegistrationService from '../services/farmRegistrationService'
 import farmService from '../services/farmService'
 import { poultryLabel } from '../utils/labels'
@@ -25,7 +27,7 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
   const [error, setError] = useState('')
   const [notice, setNotice] = useState('')
   const [form, setForm] = useState(() => newForm(user))
-  const [mapFocus, setMapFocus] = useState(null)
+  const location = useAdministrativeLocation(form, setForm)
   const [reviewNotes, setReviewNotes] = useState({})
 
   const load = useCallback(async (showLoading = true) => {
@@ -50,17 +52,12 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
       .catch(() => {})
   }, [])
 
-  const pickedPoint = form.latitude !== '' && form.longitude !== ''
-    ? { latitude: Number(form.latitude), longitude: Number(form.longitude) }
-    : null
   const set = (key) => (event) => setForm((current) => ({ ...current, [key]: event.target.value }))
-  const focusAddress = (focus) => {
-    setMapFocus(focus)
-    setForm((current) => ({ ...current, latitude: '', longitude: '' }))
-  }
 
   const submit = async (event) => {
     event.preventDefault()
+    const locationError = location.validate()
+    if (locationError) { setError(locationError); return }
     setSaving(true)
     setError('')
     setNotice('')
@@ -96,7 +93,8 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
     try {
       await farmRegistrationService.approve(record.id)
       setRecords((current) => current.filter((item) => item.id !== record.id))
-      setNotice(`Đã xác nhận hồ sơ “${record.farm_name}”. Trang trại đã được tạo.`)
+      const operationMessage = ({ create: 'Trang trại đã được tạo.', update: 'Thông tin trang trại đã được cập nhật.', delete: 'Trang trại đã được xóa.' })[record.operation || 'create']
+      setNotice(`Đã duyệt yêu cầu “${record.farm_name}”. ${operationMessage}`)
     } catch (err) {
       setError(err.message)
       await load(false)
@@ -134,7 +132,7 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
       {!loading && records.length === 0 && <div className="card"><p>Hiện không có hồ sơ nào đang chờ duyệt.</p></div>}
       {records.map((record) => (
         <article className="card" key={record.id} style={{ marginBottom: 16 }}>
-          <h2 style={{ marginTop: 0 }}>{record.farm_name}</h2>
+          <h2 style={{ marginTop: 0 }}>{record.farm_name} · {({ create: 'Đăng ký trại', update: 'Cập nhật trại', delete: 'Yêu cầu xóa trại' })[record.operation || 'create']}</h2>
           <div className="grid two">
             <div>
               <p><strong>Chủ trại:</strong> {record.owner_name}</p>
@@ -156,7 +154,7 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
           />
           <div style={{ display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 12 }}>
             <button className="btn" type="button" disabled={Boolean(busyId)} onClick={() => approve(record)}>
-              {busyId === record.id ? 'Đang xử lý…' : 'Xác nhận và tạo trang trại'}
+              {busyId === record.id ? 'Đang xử lý…' : ({ create: 'Xác nhận và tạo trại', update: 'Xác nhận cập nhật', delete: 'Xác nhận xóa trại' })[record.operation || 'create']}
             </button>
             <button className="btn secondary" type="button" disabled={Boolean(busyId)} onClick={() => reject(record)}>
               Yêu cầu bổ sung
@@ -185,10 +183,9 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
               value={form}
               knownAddresses={knownAddresses}
               idPrefix="registration"
-              onLocationFocus={focusAddress}
               onChange={(address) => setForm((current) => ({ ...current, ...address }))}
             />
-            <div className="field"><label htmlFor="registration-address">Số nhà, đường / địa chỉ chi tiết</label><input id="registration-address" value={form.address} onChange={set('address')} /></div>
+            <AddressLookupField id="registration-address" value={form.address} onChange={set('address')} geocoding={location.geocoding} />
             <div className="field">
               <label htmlFor="registration-poultry">Loại gia cầm</label>
               <select id="registration-poultry" value={form.poultry_type} onChange={set('poultry_type')}>
@@ -196,11 +193,12 @@ export default function FarmRegistrations({ user, canReview = false, onNav }) {
               </select>
             </div>
             <div className="field"><label htmlFor="registration-capacity">Tổng đàn (con)</label><input id="registration-capacity" type="number" min="0" value={form.capacity} onChange={set('capacity')} /></div>
-            <div className="field"><label htmlFor="registration-latitude">Vĩ độ</label><input id="registration-latitude" type="number" step="any" min="-90" max="90" value={form.latitude} onChange={set('latitude')} required /></div>
-            <div className="field"><label htmlFor="registration-longitude">Kinh độ</label><input id="registration-longitude" type="number" step="any" min="-180" max="180" value={form.longitude} onChange={set('longitude')} required /></div>
+            <div className="field"><label htmlFor="registration-latitude">Vĩ độ</label><input id="registration-latitude" type="number" step="any" min="-90" max="90" value={form.latitude} onChange={location.setCoordinate('latitude')} required /></div>
+            <div className="field"><label htmlFor="registration-longitude">Kinh độ</label><input id="registration-longitude" type="number" step="any" min="-180" max="180" value={form.longitude} onChange={location.setCoordinate('longitude')} required /></div>
           </div>
           <p className="map-hint">Chọn vị trí trang trại trên bản đồ để điền tọa độ.</p>
-          <div className="picker large-square-map-picker"><MapView height="100%" picked={pickedPoint} focus={mapFocus} onPick={(point) => setForm((current) => ({ ...current, latitude: String(point.latitude), longitude: String(point.longitude) }))} /></div>
+          {location.status && <p className="map-hint" role="status">{location.status}{location.retry && <button type="button" className="btn secondary" onClick={location.retry}>Thử lại</button>}</p>}
+          <div className="picker large-square-map-picker"><MapView height="100%" picked={location.picked} boundary={location.boundary} onPick={location.onPick} focus={location.focus} /></div>
           <button className="btn" type="submit" disabled={saving}>{saving ? 'Đang gửi hồ sơ…' : 'Gửi cán bộ thú y xét duyệt'}</button>
         </form>
       </div>

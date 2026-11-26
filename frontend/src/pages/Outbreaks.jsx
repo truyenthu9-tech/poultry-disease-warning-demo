@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react'
 import MapView, { MapLegend } from '../components/MapView'
 import AddressFields from '../components/AddressFields'
+import AddressLookupField from '../components/AddressLookupField'
+import useAdministrativeLocation from '../components/useAdministrativeLocation'
 import outbreakService from '../services/outbreakService'
 import alertService from '../services/alertService'
 import farmService from '../services/farmService'
@@ -8,7 +10,7 @@ import { alertStatusLabel, formatDate, outbreakStatusLabel, riskColor, riskLabel
 
 const emptyForm = {
   virus_type: 'H5N1', province: '', district: '', commune: '', hamlet: '', cases_count: 0,
-  severity: 'medium', status: 'active', radius_km: 5, latitude: '', longitude: '',
+  severity: 'medium', status: 'active', radius_km: 5, latitude: '', longitude: '', address: '',
 }
 
 export default function Outbreaks({ onNav, canWrite = false }) {
@@ -19,7 +21,7 @@ export default function Outbreaks({ onNav, canWrite = false }) {
   const [notice, setNotice] = useState('')
   const [showForm, setShowForm] = useState(false)
   const [form, setForm] = useState(emptyForm)
-  const [mapFocus, setMapFocus] = useState(null)
+  const location = useAdministrativeLocation(form, setForm, showForm)
   const [saving, setSaving] = useState(false)
   const [importing, setImporting] = useState(false)
 
@@ -35,18 +37,13 @@ export default function Outbreaks({ onNav, canWrite = false }) {
       .catch(() => {})
   }, [])
 
-  const pickedPoint = form.latitude !== '' && form.longitude !== ''
-    ? { latitude: Number(form.latitude), longitude: Number(form.longitude) }
-    : null
-  const focusAddress = (focus) => {
-    setMapFocus(focus)
-    setForm((current) => ({ ...current, latitude: '', longitude: '' }))
-  }
 
   const set = (key) => (e) => setForm({ ...form, [key]: e.target.value })
 
   const handleSubmit = async (e) => {
     e.preventDefault()
+    const locationError = location.validate()
+    if (locationError) { setError(locationError); return }
     setSaving(true)
     setError('')
     setNotice('')
@@ -57,6 +54,7 @@ export default function Outbreaks({ onNav, canWrite = false }) {
         district: form.district || null,
         commune: form.commune || null,
         hamlet: form.hamlet.trim() || null,
+        address: form.address.trim() || null,
         cases_count: Number(form.cases_count) || 0,
         severity: form.severity,
         status: form.status,
@@ -172,9 +170,9 @@ export default function Outbreaks({ onNav, canWrite = false }) {
                 value={form}
                 knownAddresses={knownAddresses}
                 idPrefix="outbreak"
-                onLocationFocus={focusAddress}
                 onChange={(address) => setForm((current) => ({ ...current, ...address }))}
               />
+              <AddressLookupField id="outbreak-address" value={form.address} onChange={set('address')} geocoding={location.geocoding} />
               <div className="field">
                 <label htmlFor="outbreak-severity">Mức độ</label>
                 <select id="outbreak-severity" value={form.severity} onChange={set('severity')}>
@@ -189,17 +187,19 @@ export default function Outbreaks({ onNav, canWrite = false }) {
               </div>
               <div className="field"><label htmlFor="outbreak-radius">Bán kính cảnh báo (km)</label><input id="outbreak-radius" type="number" step="any" min="0.1" value={form.radius_km} onChange={set('radius_km')} /></div>
               <div />
-              <div className="field"><label htmlFor="outbreak-latitude">Vĩ độ (latitude)</label><input id="outbreak-latitude" type="number" step="any" min="-90" max="90" value={form.latitude} onChange={set('latitude')} placeholder="21.17" required /></div>
-              <div className="field"><label htmlFor="outbreak-longitude">Kinh độ (longitude)</label><input id="outbreak-longitude" type="number" step="any" min="-180" max="180" value={form.longitude} onChange={set('longitude')} placeholder="105.848" required /></div>
+              <div className="field"><label htmlFor="outbreak-latitude">Vĩ độ (latitude)</label><input id="outbreak-latitude" type="number" step="any" min="-90" max="90" value={form.latitude} onChange={location.setCoordinate('latitude')} placeholder="21.17" required /></div>
+              <div className="field"><label htmlFor="outbreak-longitude">Kinh độ (longitude)</label><input id="outbreak-longitude" type="number" step="any" min="-180" max="180" value={form.longitude} onChange={location.setCoordinate('longitude')} placeholder="105.848" required /></div>
             </div>
             <p className="map-hint">Bấm lên bản đồ để chọn vị trí ổ dịch, vĩ độ và kinh độ sẽ tự điền.</p>
+            {location.status && <p className="map-hint" role="status">{location.status}{location.retry && <button type="button" className="btn secondary" onClick={location.retry}>Thử lại</button>}</p>}
             <div className="picker">
               <MapView
                 height={320}
                 outbreaks={outbreaks}
-                picked={pickedPoint}
-                focus={mapFocus}
-                onPick={(p) => setForm((f) => ({ ...f, latitude: String(p.latitude), longitude: String(p.longitude) }))}
+                picked={location.picked}
+                boundary={location.boundary}
+                focus={location.focus}
+                onPick={location.onPick}
               />
             </div>
             <button className="btn" type="submit" disabled={saving} style={{ marginTop: 12 }}>Lưu ổ dịch</button>

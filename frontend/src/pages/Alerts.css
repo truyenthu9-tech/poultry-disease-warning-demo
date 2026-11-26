@@ -1,0 +1,15 @@
+.urgent-notifications { border: 2px solid #dc2626; border-radius: 12px; margin: 18px 0 28px; padding: clamp(16px, 2.5vw, 26px); background: #fff1f2; box-shadow: 0 8px 24px rgba(153, 27, 27, .12); }
+.urgent-notifications h3 { display: flex; align-items: center; gap: 10px; margin: 0; color: #991b1b; font-size: 15px; font-weight: 850; letter-spacing: .035em; }
+.urgent-notifications h3 span { width: 26px; height: 26px; display: inline-grid; place-items: center; border-radius: 50%; background: #dc2626; color: white; font-size: 18px; }
+.urgent-notifications-intro { margin: 10px 0 17px; color: #7f1d1d; font-size: 13px; line-height: 1.6; }
+.urgent-notification-card { border: 1px solid #f87171; border-left: 6px solid #dc2626; border-radius: 9px; padding: 17px; background: #fff; color: #641b1b; box-shadow: 0 4px 12px rgba(153, 27, 27, .08); }
+.urgent-notification-card__heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; color: #991b1b; }
+.urgent-notification-card__heading span { flex: 0 0 auto; border-radius: 999px; padding: 4px 8px; background: #fee2e2; color: #991b1b; font-size: 10px; font-weight: 800; }
+.urgent-notification-card p { margin: 13px 0; color: #641b1b; font-size: 13px; line-height: 1.65; }
+.urgent-notification-card time { color: #7f1d1d; font-size: 11px; }
+.urgent-notification-card__actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 14px; }
+.urgent-notification-card__actions button { min-height: 42px; border: 1px solid #b91c1c; border-radius: 7px; padding: 0 12px; background: #b91c1c; color: #fff; font: inherit; font-size: 12px; font-weight: 700; cursor: pointer; }
+.urgent-notification-card__actions button:hover { background: #991b1b; }
+.urgent-notification-card__actions button:focus-visible { outline: 3px solid #7f1d1d; outline-offset: 3px; }
+.regular-notifications-title { margin-top: 24px; color: #405548; }
+@media (max-width: 520px) { .urgent-notification-card__heading { flex-direction: column; } }

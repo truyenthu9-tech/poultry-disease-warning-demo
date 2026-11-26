@@ -11,13 +11,15 @@ import MapPage from './pages/MapPage'
 import Accounts from './pages/Accounts'
 import FarmRegistrations from './pages/FarmRegistrations'
 import OutbreakReports from './pages/OutbreakReports'
+import LandingPage from './pages/LandingPage'
+import NotificationPopup from './components/NotificationPopup'
 import authService from './services/authService'
 
-const validViews = new Set(['login', 'register', 'dashboard', 'farms', 'farm-requests', 'outbreaks', 'outbreak-reports', 'alerts', 'map', 'accounts'])
-const publicViews = new Set(['login', 'register'])
+const validViews = new Set(['home', 'login', 'register', 'dashboard', 'farms', 'farm-requests', 'outbreaks', 'outbreak-reports', 'alerts', 'map', 'accounts'])
+const publicViews = new Set(['home', 'login', 'register'])
 const getInitialView = () => {
   const hash = window.location.hash.replace(/^#\/?/, '')
-  return validViews.has(hash) ? hash : 'login'
+  return validViews.has(hash) ? hash : 'home'
 }
 
 export default function App() {
@@ -61,7 +63,7 @@ export default function App() {
   const logout = () => {
     authService.logout()
     setUser(null)
-    go('login')
+    go('home')
   }
 
   // Chỉ quản trị viên và cán bộ thú y được thêm, sửa, xóa và tạo cảnh báo
@@ -80,12 +82,13 @@ export default function App() {
   return (
     <div className={`app ${user ? 'app--authenticated' : 'app--public'}`}>
       <a className="skip-link" href="#main-content">Bỏ qua đến nội dung</a>
-      <Navbar user={user} currentView={activeView} onNavigate={go} onLogout={logout} />
+      {activeView !== 'home' && <Navbar user={user} currentView={activeView} onNavigate={go} onLogout={logout} />}
       <main className="app-content" id="main-content" tabIndex="-1">
+        {activeView === 'home' && <LandingPage onNavigate={go} />}
         {activeView === 'login' && <Login onAuth={onAuth} onNavigate={go} />}
         {activeView === 'register' && <Register onAuth={onAuth} onNavigate={go} />}
         {activeView === 'dashboard' && <Dashboard onNav={go} user={user} />}
-        {activeView === 'farms' && <Farms onNav={go} canWrite={canWrite} />}
+        {activeView === 'farms' && <Farms onNav={go} canWrite={canWrite} user={user} />}
         {activeView === 'farm-requests' && <FarmRegistrations user={user} canReview={canWrite} onNav={go} />}
         {activeView === 'outbreak-reports' && <OutbreakReports user={user} canReview={canWrite} />}
         {activeView === 'outbreaks' && <Outbreaks onNav={go} canWrite={canWrite} />}
@@ -93,6 +96,7 @@ export default function App() {
         {activeView === 'alerts' && <Alerts onNav={go} canWrite={canWrite} />}
         {activeView === 'accounts' && isAdmin && <Accounts user={user} onAccountUpdated={setUser} />}
       </main>
+      {user && <NotificationPopup user={user} onNavigate={go} />}
     </div>
   )
 }

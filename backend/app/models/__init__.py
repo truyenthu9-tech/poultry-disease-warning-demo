@@ -15,9 +15,10 @@ from app.models.farm_registration import FarmRegistration  # noqa: F401
 from app.models.outbreak import Outbreak  # noqa: F401
 from app.models.outbreak_report import OutbreakReport  # noqa: F401
 from app.models.alert import Alert  # noqa: F401
+from app.models.notification import Notification  # noqa: F401
 
 __all__ = [
-    "Base", "User", "Farm", "FarmRegistration", "Outbreak", "OutbreakReport", "Alert",
+    "Base", "User", "Farm", "FarmRegistration", "Outbreak", "OutbreakReport", "Alert", "Notification",
     "PoultryType", "OutbreakStatus", "Severity", "RiskLevel", "AlertStatus", "UserRole",
     "FarmRegistrationStatus",
 ]

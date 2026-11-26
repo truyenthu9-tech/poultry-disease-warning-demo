@@ -12,9 +12,10 @@ from app.core.database import get_db
 from app.models.enums import OutbreakStatus, Severity
 from app.models.outbreak import Outbreak
 from app.models.outbreak_report import OutbreakReport
+from app.models.farm import Farm
 from app.schemas.outbreak_report import OutbreakReportCreate, OutbreakReportReject, OutbreakReportResponse
 from app.schemas.user import UserResponse
-from app.utils.geo import location_to_geometry
+from app.services.in_app_notification_service import add_notification, notify_staff
 
 outbreak_report_router = APIRouter(prefix="/outbreak-reports")
 
@@ -36,14 +37,34 @@ async def submit_outbreak_report(
     db: AsyncSession = Depends(get_db),
     current: UserResponse = Depends(get_current_user),
 ):
-    data = payload.model_dump(exclude={"location"})
+    farm = await db.scalar(
+        select(Farm).where(Farm.id == payload.farm_id, Farm.owner_user_id == current.id, Farm.is_active.is_(True))
+    )
+    if farm is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Không tìm thấy trang trại đang hoạt động thuộc tài khoản của bạn")
+    if farm.location is None:
+        raise HTTPException(status.HTTP_400_BAD_REQUEST, "Trang trại chưa có vị trí trên bản đồ")
     report = OutbreakReport(
-        **data,
+        reporter_name=farm.owner_name,
+        phone=farm.phone,
+        virus_type="Nghi mắc bệnh gia cầm",
+        province=farm.province,
+        district=farm.district,
+        commune=farm.commune,
+        hamlet=farm.hamlet,
+        address=farm.address,
+        onset_date=payload.onset_date,
+        cases_count=payload.cases_count,
+        location=farm.location,
         submitted_by_id=current.id,
-        location=location_to_geometry(payload.location.latitude, payload.location.longitude),
         status="pending",
     )
     db.add(report)
+    await db.flush()
+    await notify_staff(
+        db, "Báo cáo dịch bệnh mới", f"{report.reporter_name} gửi báo cáo tại {report.hamlet or report.commune or report.province}.",
+        "outbreak_report", "outbreak_report", report.id,
+    )
     await db.commit()
     await db.refresh(report)
     return report
@@ -113,6 +134,11 @@ async def approve_outbreak_report(
     report.reviewed_by_id = current.id
     report.reviewed_at = now
     report.outbreak_id = outbreak.id
+    add_notification(
+        db, report.submitted_by_id, "Báo cáo dịch bệnh đã được xác nhận",
+        f"Báo cáo tại {report.hamlet or report.commune or report.province} đã được cán bộ thú y xác nhận.",
+        "outbreak_report_result", "outbreak_report", report.id,
+    )
     await db.commit()
     await db.refresh(report)
     return report
@@ -130,6 +156,11 @@ async def reject_outbreak_report(
     report.reviewed_by_id = current.id
     report.reviewed_at = datetime.now(timezone.utc)
     report.review_note = payload.review_note
+    add_notification(
+        db, report.submitted_by_id, "Báo cáo dịch bệnh cần bổ sung",
+        f"Báo cáo tại {report.hamlet or report.commune or report.province} cần bổ sung: {payload.review_note}",
+        "outbreak_report_result", "outbreak_report", report.id,
+    )
     await db.commit()
     await db.refresh(report)
     return report

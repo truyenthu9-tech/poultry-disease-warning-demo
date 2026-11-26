@@ -11,6 +11,7 @@ const links = [
 ]
 
 const publicLinks = [
+  { path: 'home', label: 'Trang chủ' },
   { path: 'login', label: 'Đăng nhập' },
   { path: 'register', label: 'Đăng ký' },
 ]
@@ -43,8 +44,8 @@ export default function Navbar({ user, currentView, onNavigate, onLogout }) {
         <button
           className="brand"
           type="button"
-          aria-label={user ? (user.role === 'admin' ? 'Về quản lý tài khoản' : 'Về trang tổng quan') : 'Về trang đăng nhập'}
-          onClick={() => onNavigate(user ? (user.role === 'admin' ? 'accounts' : 'dashboard') : 'login')}
+          aria-label={user ? (user.role === 'admin' ? 'Về quản lý tài khoản' : 'Về trang tổng quan') : 'Về trang chủ'}
+          onClick={() => onNavigate(user ? (user.role === 'admin' ? 'accounts' : 'dashboard') : 'home')}
         >
           <span className="brand-mark"><Icon name="bird" size={22} /></span>
           <span className="brand-copy">
